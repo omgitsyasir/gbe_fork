@@ -16,7 +16,7 @@ env:
 jobs:
   emu-win-all:
     name: "Emu win all"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-win.yml"
 
   emu-win-prep:
@@ -109,7 +109,7 @@ jobs:
 
   emu-linux-all:
     name: "Emu linux all"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-linux.yml"
 
   emu-linux-prep:
@@ -198,7 +198,7 @@ jobs:
 
   migrate_gse_script-win:
     name: "Migrate GSE win"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/migrate_gse-build-win.yml"
 
   migrate_gse_script-win-prep:
@@ -258,7 +258,7 @@ jobs:
 
   migrate_gse_script-linux:
     name: Migrate GSE linux
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/migrate_gse-build-linux.yml"
 
   migrate_gse_script-linux-prep:
@@ -310,7 +310,7 @@ jobs:
 
   emu-win-all-vs22:
     name: "Emu win all vs22"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-win-vs22.yml"
 
   emu-win-prep-vs22:
@@ -402,7 +402,7 @@ jobs:
 
   migrate_gse_script-win-vs22:
     name: "Migrate GSE win vs22"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/migrate_gse-build-win-vs22.yml"
 
   migrate_gse_script-win-prep-vs22:
@@ -469,7 +469,7 @@ jobs:
 
   emu-win-arm-all:
     name: "Emu win arm all"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-win-arm.yml"
 
   emu-win-arm-prep:
@@ -552,7 +552,7 @@ jobs:
 
   emu-linux-arm-all:
     name: "Emu linux arm all"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-linux-arm.yml"
 
   emu-linux-arm-prep:

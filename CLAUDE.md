@@ -115,6 +115,19 @@ Use `config=release_x86` for 32-bit.
 - `emu-pull-request.yml`: PRs targeting `dev` build Windows (vs2026 and vs2022), Linux, Linux ARM.
 - `emu-build-all-*.yml` / `emu-deps-*.yml`: reusable matrices and cached dependency builds.
 - `release.yml`: triggers on `release-*` tags only.
+- **Fork guard:** the root jobs of the upstream workflows with automatic triggers (`emu-pull-request.yml`,
+  `migrate_gse-pull-request.yml`, `release.yml`) carry
+  `if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }}`
+  marked `# LAPIS:`. On this fork they show as skipped instead of failing; a manual run still works. So PRs into
+  `dev` here get no upstream CI. Re-check the guards after each upstream merge (`git grep -n "LAPIS" .github`).
+- **This fork has no `third-party/*` branches** (only `dev` and `main`). Upstream workflows check those out from the
+  current repo, so they cannot run here. The `lapis-gbe-*` workflows fetch them from `Detanup01/gbe_fork` at the
+  commits the submodules pin (`THIRD_PARTY_REPO`). Pushing those branches to `origin` would remove that dependency.
+- `lapis-gbe-deps.yml`: builds and caches `build/deps/{win/vs2022,linux/gmake}`. The key includes the pinned
+  third-party commits and `hashFiles('premake5-deps.lua')`. Runs on pushes to `dev` touching deps, weekly (keeps the
+  cache from 7-day eviction), on demand, and as a reusable step of the release. Tag runs restore caches made on `dev`;
+  a cache made by a tag run serves only that tag, so a cold release takes about 20 minutes longer.
+- `lapis-gbe-release.yml`: see [Releases](#releases).
 
 ## Extension points
 
@@ -306,7 +319,54 @@ Bridge Profile's environment variables.
   ```
 - PRs go to `origin`, never to `upstream`, unless explicitly asked.
 - Release tags: `lapis-gbe-vMAJOR.MINOR.PATCH` (annotated, on `main`). Bump MAJOR for a breaking IPC change.
-- `release.yml` does not match these tags. A `lapis-release.yml` workflow is still needed to publish them.
+  An optional suffix (`-rc.1`) marks the GitHub Release as a pre-release. `release.yml` does not match these tags.
+
+## Releases
+
+Release from a clean `dev` with `Scripts/release.ps1`. Always dry-run first:
+
+```powershell
+.\Scripts\release.ps1 -Version 0.1.0 -DryRun
+```
+
+```powershell
+.\Scripts\release.ps1 -Version 0.1.0
+```
+
+The script checks that `dev` is checked out, the tree is clean (untracked files count), `dev` is not behind
+`origin/dev`, `main` (local and `origin`) fast-forwards to `dev`, and the tag exists neither locally nor on `origin`.
+Then it fast-forwards `main` to `dev` without switching branches (`git fetch . dev:main`), pushes `main` and `dev`
+atomically, creates the annotated tag `lapis-gbe-v<Version>` and pushes it in a **separate** `git push` so GitHub
+starts the workflow. `-DryRun` fetches and runs every check, then prints the changing commands instead of running
+them. `-Remote` defaults to `origin`.
+
+`.github/workflows/lapis-gbe-release.yml` runs on that tag push, or manually with a `lapis-gbe-v*` tag picked in
+"Use workflow from" (a branch is rejected):
+
+1. `verify`: the ref is a tag matching `lapis-gbe-vX.Y.Z[-suffix]`, it points at the commit being built, and that
+   commit is on `origin/main`.
+2. `deps`: calls `lapis-gbe-deps.yml` (cache hit or build).
+3. `build-win` (`windows-2022`, vs2022, `Win32`/`x64`) and `build-linux` (`ubuntu-24.04`, gmake, `x86`/`x64`):
+   `api_regular`, release config, no overlay.
+4. `package`: checks each binary's format with `file`, then builds the archives with sorted entries, the tagged
+   commit's timestamp, fixed modes (0644 DLLs, 0755 `.so`) and no owner or extra fields (`zip -X -D`,
+   `tar --sort=name --owner=0 --group=0`, `gzip -n`).
+5. `publish` (the only job with `contents: write`): creates the GitHub Release `Lapis GBE <tag>` with `gh`. A rerun
+   replaces the assets of an existing release.
+
+Release assets (fixed names, for LapisPacker):
+
+| Asset | Contents |
+| --- | --- |
+| `lapis-gbe-win-x64.zip` | `steam_api64.dll` |
+| `lapis-gbe-win-x86.zip` | `steam_api.dll` |
+| `lapis-gbe-linux-x64.tar.gz` | `libsteam_api.so` |
+| `lapis-gbe-linux-x86.tar.gz` | `libsteam_api.so` |
+| `lapis-gbe-all.zip` | `win/x64/steam_api64.dll`, `win/x86/steam_api.dll`, `linux/x64/libsteam_api.so`, `linux/x86/libsteam_api.so` |
+| `SHA256SUMS.txt` | `sha256sum` lines for the five archives |
+
+A failed run leaves the tag in place. Rerun the workflow for a transient failure; for a code fix, release a new patch
+version rather than moving a published tag.
 
 ## Coding conventions
 

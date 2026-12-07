@@ -1,0 +1,224 @@
+# Builds and caches the third-party dependencies that lapis-gbe-release.yml needs.
+#
+# The cache key is derived from premake5-deps.lua and the commits pinned by the third-party submodules, so a dep
+# change produces a new cache entry instead of reusing a stale one. Caches made on `dev` (the default branch) can be
+# restored by tag runs, so pushes to `dev` that touch the deps and a weekly scheduled run keep one warm: a release
+# then skips the ~20 minute dependency build.
+name: "Lapis GBE deps"
+
+on:
+  workflow_call:
+    outputs:
+      win-key:
+        description: "Cache key of build/deps/win/vs2022"
+        value: "${{ jobs.deps-win.outputs.key }}"
+      win-common-sha:
+        description: "Commit pinned for third-party/common/win"
+        value: "${{ jobs.deps-win.outputs.common-sha }}"
+      win-build-sha:
+        description: "Commit pinned for third-party/build/win"
+        value: "${{ jobs.deps-win.outputs.build-sha }}"
+      linux-key:
+        description: "Cache key of build/deps/linux/gmake"
+        value: "${{ jobs.deps-linux.outputs.key }}"
+      linux-common-sha:
+        description: "Commit pinned for third-party/common/linux"
+        value: "${{ jobs.deps-linux.outputs.common-sha }}"
+      linux-build-sha:
+        description: "Commit pinned for third-party/build/linux"
+        value: "${{ jobs.deps-linux.outputs.build-sha }}"
+  workflow_dispatch:
+  push:
+    branches: ["dev"]
+    paths:
+      - "premake5-deps.lua"
+      - "third-party/**"
+      - ".github/workflows/lapis-gbe-deps.yml"
+  schedule:
+    # weekly, so the cache on dev is not evicted after 7 days without access
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: "read"
+
+env:
+  # The fork does not carry the third-party/* orphan branches; fetch the pinned commits from upstream.
+  THIRD_PARTY_REPO: "Detanup01/gbe_fork"
+  MAX_PARALLEL_JOBS: 4
+
+jobs:
+  deps-win:
+    name: "deps (win)"
+    runs-on: "windows-2022"
+    timeout-minutes: 90
+    outputs:
+      key: "${{ steps.key.outputs.key }}"
+      common-sha: "${{ steps.key.outputs.common }}"
+      build-sha: "${{ steps.key.outputs.build }}"
+    env:
+      DEPS_DIR: "build/deps/win/vs2022"
+
+    steps:
+      - name: "Ensure LF line ending"
+        shell: "cmd"
+        run: |
+          git config --global core.autocrlf false
+          git config --system core.autocrlf false
+
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      - name: "Compute cache key"
+        id: "key"
+        shell: "bash"
+        run: |
+          set -euo pipefail
+          deps=$(git rev-parse HEAD:third-party/deps/win)
+          deps_common=$(git rev-parse HEAD:third-party/deps/common)
+          common=$(git rev-parse HEAD:third-party/common/win)
+          build=$(git rev-parse HEAD:third-party/build/win)
+          {
+            echo "deps=$deps"
+            echo "deps-common=$deps_common"
+            echo "common=$common"
+            echo "build=$build"
+            echo "key=lapis-deps-win-vs2022-${deps:0:12}-${deps_common:0:12}-${common:0:12}-${{ hashFiles('premake5-deps.lua') }}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: "Look up cache"
+        id: "cache"
+        uses: actions/cache/restore@v5
+        with:
+          key: "${{ steps.key.outputs.key }}"
+          path: "${{ env.DEPS_DIR }}"
+          # a scheduled run downloads the cache to mark it as used
+          lookup-only: ${{ github.event_name != 'schedule' }}
+
+      - name: "Clone third-party (common/win)"
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ steps.key.outputs.common }}"
+          path: "third-party/common/win"
+
+      - name: "Clone third-party (deps/win)"
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ steps.key.outputs.deps }}"
+          path: "third-party/deps/win"
+
+      - name: "Clone third-party (deps/common)"
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ steps.key.outputs.deps-common }}"
+          path: "third-party/deps/common"
+
+      - name: "Build deps"
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: "cmd"
+        run: |
+          set "CMAKE_GENERATOR=Visual Studio 17 2022"
+          "third-party\common\win\premake\premake5.exe" --file=premake5-deps.lua --64-build --32-build --all-ext --all-build --j=${{ env.MAX_PARALLEL_JOBS }} --verbose --clean --os=windows vs2022
+
+      - name: "Save cache"
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          key: "${{ steps.key.outputs.key }}"
+          path: "${{ env.DEPS_DIR }}"
+
+  deps-linux:
+    name: "deps (linux)"
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 90
+    outputs:
+      key: "${{ steps.key.outputs.key }}"
+      common-sha: "${{ steps.key.outputs.common }}"
+      build-sha: "${{ steps.key.outputs.build }}"
+    env:
+      DEPS_DIR: "build/deps/linux/gmake"
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      - name: "Compute cache key"
+        id: "key"
+        shell: "bash"
+        run: |
+          set -euo pipefail
+          deps=$(git rev-parse HEAD:third-party/deps/linux)
+          deps_common=$(git rev-parse HEAD:third-party/deps/common)
+          common=$(git rev-parse HEAD:third-party/common/linux)
+          build=$(git rev-parse HEAD:third-party/build/linux)
+          {
+            echo "deps=$deps"
+            echo "deps-common=$deps_common"
+            echo "common=$common"
+            echo "build=$build"
+            echo "key=lapis-deps-linux-gmake-${deps:0:12}-${deps_common:0:12}-${common:0:12}-${{ hashFiles('premake5-deps.lua') }}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: "Look up cache"
+        id: "cache"
+        uses: actions/cache/restore@v5
+        with:
+          key: "${{ steps.key.outputs.key }}"
+          path: "${{ env.DEPS_DIR }}"
+          lookup-only: ${{ github.event_name != 'schedule' }}
+
+      - name: "Clone third-party (common/linux)"
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ steps.key.outputs.common }}"
+          path: "third-party/common/linux"
+
+      - name: "Clone third-party (deps/linux)"
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ steps.key.outputs.deps }}"
+          path: "third-party/deps/linux"
+
+      - name: "Clone third-party (deps/common)"
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ steps.key.outputs.deps-common }}"
+          path: "third-party/deps/common"
+
+      - name: "Install packages"
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: "bash"
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential gcc-multilib g++-multilib libglx-dev libgl-dev libx11-dev:i386 \
+            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxcb1-dev libxcb-keysyms1-dev \
+            libxcb-xinput-dev libxcb-xkb-dev
+
+      - name: "Build deps"
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: "bash"
+        run: |
+          set -euo pipefail
+          # same as upstream CI: nested build dirs otherwise hit permission errors
+          sudo chmod -R 777 "$GITHUB_WORKSPACE"
+          chmod +x third-party/common/linux/premake/premake5
+          CMAKE_GENERATOR="Unix Makefiles" third-party/common/linux/premake/premake5 --file=premake5-deps.lua --64-build --32-build --all-ext --all-build --j=${{ env.MAX_PARALLEL_JOBS }} --verbose --clean --os=linux gmake
+
+      - name: "Save cache"
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          key: "${{ steps.key.outputs.key }}"
+          path: "${{ env.DEPS_DIR }}"

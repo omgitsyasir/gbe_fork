@@ -21,20 +21,20 @@ permissions:
 jobs:
   emu-win-all:
     name: "win"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-win.yml"
 
   emu-win-all-vs22:
     name: "win vs22"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-win-vs22.yml"
 
   emu-linux-all:
     name: "linux"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-linux.yml"
 
   emu-linux-all-arm:
     name: "linux arm"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/emu-build-all-linux-arm.yml"

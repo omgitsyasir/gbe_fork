@@ -13,16 +13,16 @@ permissions:
 jobs:
   script-win:
     name: "Migrate GSE win"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/migrate_gse-build-win.yml"
 
   script-win-vs22:
     name: "Migrate GSE win vs22"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/migrate_gse-build-win-vs22.yml"
 
 
   script-linux:
     name: "Migrate GSE linux"
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }} # LAPIS: skip automatic runs on forks
     uses: "./.github/workflows/migrate_gse-build-linux.yml"

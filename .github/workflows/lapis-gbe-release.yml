@@ -1,0 +1,327 @@
+# Builds the regular (no overlay) Steam API emulator for Windows and Linux, x64 and x86, and publishes a GitHub
+# Release with deterministic archives for LapisPacker. Start it with Scripts/release.ps1, which pushes the tag.
+#
+# Safety: the run must start from a `lapis-gbe-vMAJOR.MINOR.PATCH[-suffix]` tag (a manual run must pick the tag in
+# "Use workflow from"), and the tagged commit must be on `main`.
+name: "Lapis GBE release"
+
+on:
+  push:
+    tags: ["lapis-gbe-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: "read"
+
+concurrency:
+  group: "lapis-gbe-release-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  # The fork does not carry the third-party/* orphan branches; fetch the pinned commits from upstream.
+  THIRD_PARTY_REPO: "Detanup01/gbe_fork"
+  MAX_PARALLEL_JOBS: 4
+
+jobs:
+  verify:
+    name: "Verify tag"
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 5
+    outputs:
+      tag: "${{ steps.check.outputs.tag }}"
+      prerelease: "${{ steps.check.outputs.prerelease }}"
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: "Check tag and branch"
+        id: "check"
+        shell: "bash"
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            echo "::error::Run this workflow from a lapis-gbe-v* tag, not from '$GITHUB_REF'."
+            exit 1
+          fi
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^lapis-gbe-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$tag' does not match lapis-gbe-vMAJOR.MINOR.PATCH[-suffix]."
+            exit 1
+          fi
+          commit=$(git rev-parse "refs/tags/$tag^{commit}")
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag '$tag' points to $commit, but the run is building $GITHUB_SHA."
+            exit 1
+          fi
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::Tag '$tag' ($commit) is not on main. Merge dev into main first (Scripts/release.ps1)."
+            exit 1
+          fi
+          prerelease=false
+          [[ "$tag" == *-*-*-* ]] && prerelease=true # anything after lapis-gbe-vX.Y.Z
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag from $commit (prerelease: $prerelease)"
+
+  deps:
+    name: "Deps"
+    needs: ["verify"]
+    uses: "./.github/workflows/lapis-gbe-deps.yml"
+
+  build-win:
+    name: "Build win ${{ matrix.arch }}"
+    needs: ["deps"]
+    runs-on: "windows-2022"
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: "x64", platform: "x64", file: "steam_api64.dll" }
+          - { arch: "x86", platform: "Win32", file: "steam_api.dll" }
+
+    steps:
+      - name: "Ensure LF line ending"
+        shell: "cmd"
+        run: |
+          git config --global core.autocrlf false
+          git config --system core.autocrlf false
+
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      - name: "Add MSBuild to PATH"
+        uses: microsoft/setup-msbuild@v3
+
+      - name: "Restore deps"
+        uses: actions/cache/restore@v5
+        with:
+          key: "${{ needs.deps.outputs.win-key }}"
+          path: "build/deps/win/vs2022"
+          fail-on-cache-miss: true
+
+      - name: "Clone third-party (common/win)"
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ needs.deps.outputs.win-common-sha }}"
+          path: "third-party/common/win"
+
+      - name: "Clone third-party (build/win)"
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ needs.deps.outputs.win-build-sha }}"
+          path: "third-party/build/win"
+
+      - name: "Generate project files"
+        shell: "cmd"
+        run: |
+          "third-party\common\win\premake\premake5.exe" --file=premake5.lua --genproto --emubuild=${{ github.sha }} --dosstub --winrsrc --winsign --os=windows vs2022
+
+      - name: "Build api_regular"
+        shell: "cmd"
+        working-directory: "build/project/vs2022/win"
+        run: |
+          msbuild /nologo /target:api_regular /m:1 -p:CL_MPCount=${{ env.MAX_PARALLEL_JOBS }} /v:m /p:Configuration=release,Platform=${{ matrix.platform }} gbe.sln
+
+      - name: "Upload binary"
+        uses: actions/upload-artifact@v7
+        with:
+          name: "bin-win-${{ matrix.arch }}"
+          path: "build/win/vs2022/release/regular/${{ matrix.arch }}/${{ matrix.file }}"
+          if-no-files-found: "error"
+          retention-days: 3
+
+  build-linux:
+    name: "Build linux ${{ matrix.arch }}"
+    needs: ["deps"]
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: ["x64", "x86"]
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      - name: "Restore deps"
+        uses: actions/cache/restore@v5
+        with:
+          key: "${{ needs.deps.outputs.linux-key }}"
+          path: "build/deps/linux/gmake"
+          fail-on-cache-miss: true
+
+      - name: "Clone third-party (common/linux)"
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ needs.deps.outputs.linux-common-sha }}"
+          path: "third-party/common/linux"
+
+      - name: "Clone third-party (build/linux)"
+        uses: actions/checkout@v6
+        with:
+          repository: "${{ env.THIRD_PARTY_REPO }}"
+          ref: "${{ needs.deps.outputs.linux-build-sha }}"
+          path: "third-party/build/linux"
+
+      - name: "Install packages"
+        shell: "bash"
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential gcc-multilib g++-multilib libglx-dev libgl-dev libx11-dev:i386 \
+            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxcb1-dev libxcb-keysyms1-dev \
+            libxcb-xinput-dev libxcb-xkb-dev
+
+      - name: "Generate project files"
+        shell: "bash"
+        run: |
+          set -euo pipefail
+          # same as upstream CI: nested build dirs otherwise hit permission errors
+          sudo chmod -R 777 "$GITHUB_WORKSPACE"
+          chmod +x third-party/common/linux/premake/premake5
+          third-party/common/linux/premake/premake5 --file=premake5.lua --genproto --emubuild=${{ github.sha }} --os=linux gmake
+
+      - name: "Build api_regular"
+        shell: "bash"
+        run: make -C build/project/gmake/linux -j ${{ env.MAX_PARALLEL_JOBS }} config=release_${{ matrix.arch }} api_regular
+
+      - name: "Upload binary"
+        uses: actions/upload-artifact@v7
+        with:
+          name: "bin-linux-${{ matrix.arch }}"
+          path: "build/linux/gmake/release/regular/${{ matrix.arch }}/libsteam_api.so"
+          if-no-files-found: "error"
+          retention-days: 3
+
+  package:
+    name: "Package"
+    needs: ["verify", "build-win", "build-linux"]
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 10
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      - name: "Download binaries"
+        uses: actions/download-artifact@v8
+        with:
+          pattern: "bin-*"
+          path: "${{ runner.temp }}/bin"
+
+      - name: "Create archives"
+        shell: "bash"
+        env:
+          BIN: "${{ runner.temp }}/bin"
+          STAGE: "${{ runner.temp }}/stage"
+          OUT: "${{ github.workspace }}/release"
+        run: |
+          set -euo pipefail
+          export TZ=UTC LC_ALL=C
+          epoch=$(git log -1 --format=%ct HEAD)
+
+          # check each binary is the expected format before shipping it
+          expect() { file -b "$1" | grep -Eq "$2" || { echo "::error::$1 is not $2: $(file -b "$1")"; exit 1; }; }
+          expect "$BIN/bin-win-x64/steam_api64.dll" "PE32\+ executable.*x86-64"
+          expect "$BIN/bin-win-x86/steam_api.dll" "PE32 executable.*Intel (80386|i386)"
+          expect "$BIN/bin-linux-x64/libsteam_api.so" "ELF 64-bit LSB shared object, x86-64"
+          expect "$BIN/bin-linux-x86/libsteam_api.so" "ELF 32-bit LSB shared object, Intel (80386|i386)"
+
+          # fixed layout, modes and timestamps so identical binaries give identical archives
+          mkdir -p "$STAGE"/{win/x64,win/x86,linux/x64,linux/x86} "$OUT"
+          install -m 0644 "$BIN/bin-win-x64/steam_api64.dll" "$STAGE/win/x64/"
+          install -m 0644 "$BIN/bin-win-x86/steam_api.dll" "$STAGE/win/x86/"
+          install -m 0755 "$BIN/bin-linux-x64/libsteam_api.so" "$STAGE/linux/x64/"
+          install -m 0755 "$BIN/bin-linux-x86/libsteam_api.so" "$STAGE/linux/x86/"
+          find "$STAGE" -exec touch -h -d "@$epoch" {} +
+
+          # zip: -X drops uid/gid and extra timestamps, -D omits directory entries; files are listed in a fixed order
+          mkzip() { local dir=$1 out=$2; shift 2; (cd "$dir" && zip -X -D -9 -q "$OUT/$out" "$@"); }
+          mktgz() {
+            local dir=$1 out=$2; shift 2
+            tar -C "$dir" --sort=name --format=gnu --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+              -cf - "$@" | gzip -9 -n > "$OUT/$out"
+          }
+
+          mkzip "$STAGE/win/x64" lapis-gbe-win-x64.zip steam_api64.dll
+          mkzip "$STAGE/win/x86" lapis-gbe-win-x86.zip steam_api.dll
+          mktgz "$STAGE/linux/x64" lapis-gbe-linux-x64.tar.gz libsteam_api.so
+          mktgz "$STAGE/linux/x86" lapis-gbe-linux-x86.tar.gz libsteam_api.so
+          mkzip "$STAGE" lapis-gbe-all.zip \
+            linux/x64/libsteam_api.so linux/x86/libsteam_api.so win/x64/steam_api64.dll win/x86/steam_api.dll
+
+          cd "$OUT"
+          sha256sum lapis-gbe-*.tar.gz lapis-gbe-*.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          unzip -l lapis-gbe-all.zip
+
+      - name: "Upload release files"
+        uses: actions/upload-artifact@v7
+        with:
+          name: "lapis-gbe-release"
+          path: "release/*"
+          if-no-files-found: "error"
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: "Publish release"
+    needs: ["verify", "package"]
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 10
+    permissions:
+      contents: "write"
+
+    steps:
+      - name: "Download release files"
+        uses: actions/download-artifact@v8
+        with:
+          name: "lapis-gbe-release"
+          path: "release"
+
+      - name: "Create or update GitHub Release"
+        shell: "bash"
+        working-directory: "release"
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          GH_REPO: "${{ github.repository }}"
+          TAG: "${{ needs.verify.outputs.tag }}"
+          PRERELEASE: "${{ needs.verify.outputs.prerelease }}"
+        run: |
+          set -euo pipefail
+          files=(lapis-gbe-win-x64.zip lapis-gbe-win-x86.zip lapis-gbe-linux-x64.tar.gz lapis-gbe-linux-x86.tar.gz
+                 lapis-gbe-all.zip SHA256SUMS.txt)
+          {
+            echo "Steam API emulator with the Lapis bridge, built from \`$GITHUB_SHA\`."
+            echo
+            echo "| Archive | Contents |"
+            echo "| --- | --- |"
+            echo "| \`lapis-gbe-win-x64.zip\` | \`steam_api64.dll\` |"
+            echo "| \`lapis-gbe-win-x86.zip\` | \`steam_api.dll\` |"
+            echo "| \`lapis-gbe-linux-x64.tar.gz\` | \`libsteam_api.so\` |"
+            echo "| \`lapis-gbe-linux-x86.tar.gz\` | \`libsteam_api.so\` |"
+            echo "| \`lapis-gbe-all.zip\` | \`win/x64/steam_api64.dll\`, \`win/x86/steam_api.dll\`, \`linux/x64/libsteam_api.so\`, \`linux/x86/libsteam_api.so\` |"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG exists; replacing its assets."
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            flags=()
+            [[ "$PRERELEASE" == "true" ]] && flags+=(--prerelease)
+            gh release create "$TAG" "${files[@]}" --verify-tag --title "Lapis GBE $TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+          fi
