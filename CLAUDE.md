@@ -1,0 +1,290 @@
+# CLAUDE.md
+
+Fork of [`Detanup01/gbe_fork`](https://github.com/Detanup01/gbe_fork) (a Steam API emulator) that adds a **Lapis
+bridge**: the emulator reports game events to an external Lapis process over local IPC.
+
+- `origin` = `omgitsyasir/gbe_fork`, `upstream` = `Detanup01/gbe_fork`
+- Default branch: `dev`
+- `lapis_bridge/` does not exist yet. The sections below about it are the design to follow when building it.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `dll/` | Emulator core, one `steam_*.cpp` per Steam interface. Headers are in `dll/dll/` |
+| `overlay_experimental/` | ImGui in-game overlay (experimental builds only) |
+| `sdk/` | Steamworks SDK headers, all interface versions. Do not edit |
+| `libs/` | Vendored: nlohmann json, simpleini, detours, stb, utfcpp, gamepad |
+| `helpers/`, `crash_printer/` | Shared utilities (`common_helpers::KillableWorker`), crash handler |
+| `tools/` | `generate_interfaces`, `lobby_connect`, `steamclient_loader`, `migrate_gse` |
+| `steamclient/`, `steam_old_lib/`, `game_overlay_renderer_lib/`, `networking_sockets_lib/` | Extra DLL targets |
+| `post_build/` | Files shipped with releases. `steam_settings.EXAMPLE/` documents every config key |
+| `third-party/` | Submodules pointing at orphan branches of the repo (premake, vswhere, signing tools, cmake, dep sources) |
+| `dev.notes/` | Upstream developer notes (cross compiling, interface dispatch) |
+| `z_original_repo_files/` | Legacy Goldberg build files. Unused, ignore |
+| `build/`, `proto_gen/` | Generated, git-ignored |
+
+There are no checked-in `.sln`, `.vcxproj`, CMake or Make files. **Premake** (`premake5.lua`) generates projects into
+`build/project/<action>/<os>/`; `premake5-deps.lua` builds third-party deps into `build/deps/<os>/<action>/`.
+
+There is no unit test suite (only `tests/gamepad` and crash printer test programs).
+
+### Main targets
+
+| Project | Windows output | Linux output | Overlay |
+| --- | --- | --- | --- |
+| `api_regular` | `steam_api64.dll` / `steam_api.dll` | `libsteam_api.so` | no |
+| `api_experimental` | same names | same | yes (`EMU_OVERLAY`) |
+| `steamclient_experimental` | `steamclient64.dll` / `steamclient.dll` | `steamclient.so` | yes |
+| `steamclient_regular` (Linux) | | `steamclient.so` | no |
+
+Output path: `build/<win|linux>/<action>/<debug|release>/<regular|experimental|...>/<x64|x86>/`
+
+## Toolchain on the dev machine (checked 2026-12-07)
+
+| Tool | State |
+| --- | --- |
+| Visual Studio Build Tools 2022 | 17.14.45, `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` |
+| MSBuild / MSVC | 17.14 / 14.44.35207, x64 and x86. **No ARM64 compiler** |
+| Windows SDK | 10.0.26100.0 |
+| Premake | 5.0.0-beta8, bundled: `third-party\common\win\premake\premake5.exe` |
+| CMake | Bundled in `third-party\deps\win\cmake` (also shipped with Build Tools). Not on PATH |
+| Python | 3.13 (only needed for `tools/migrate_gse`) |
+| Git | Installed, `core.autocrlf=true` (CI sets it to `false`) |
+| Docker, WSL, gcc, clang, make, `gh` | **Not installed** |
+
+`msbuild`, `cl`, `cmake` are not on PATH.
+
+## Building on Windows
+
+**Verified on this machine (2026-12-07):** the dependency, generate and `api_regular` release commands below all
+succeeded (dependencies took about 17 minutes; each DLL built with 0 errors and 20 warnings). `api_experimental`,
+steamclient and debug builds have not been tried. The built DLLs have not been tested in a game.
+
+Do **not** use `build_win_premake.bat` here: it hardcodes `vs2026` and ARM64, neither of which is installed.
+
+Run from the repository root in PowerShell.
+
+Submodules (once per clone):
+
+```powershell
+git submodule update --init --recursive
+```
+
+Dependencies (once; slow; `--clean` wipes previous dep builds):
+
+```powershell
+$env:CMAKE_GENERATOR = "Visual Studio 17 2022"; .\third-party\common\win\premake\premake5.exe --file=premake5-deps.lua --64-build --32-build --all-ext --all-build --j=4 --verbose --clean --os=windows vs2022
+```
+
+Generate the solution (again after adding or removing source files, or editing `.proto` or `premake5.lua`):
+
+```powershell
+.\third-party\common\win\premake\premake5.exe --file=premake5.lua --genproto --dosstub --winrsrc --winsign --os=windows vs2022
+```
+
+`steam_api64.dll`:
+
+```powershell
+& "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe" build\project\vs2022\win\gbe.sln /nologo /m /target:api_regular /p:Configuration=release /p:Platform=x64
+```
+
+`steam_api.dll` (the MSBuild platform name is `Win32`):
+
+```powershell
+& "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe" build\project\vs2022\win\gbe.sln /nologo /m /target:api_regular /p:Configuration=release /p:Platform=Win32
+```
+
+Use `/target:api_experimental` for the overlay build, and `Configuration=debug` for builds with `PRINT_DEBUG` logging.
+
+## Building Linux `libsteam_api.so`
+
+**CI:** run the "Build emu (Linux)" workflow (`emu-build-all-linux.yml`, `workflow_dispatch`).
+
+**Docker** (untested; Docker is not installed here and the repo has no Dockerfile). This mirrors CI:
+
+```powershell
+docker run --rm -v "${PWD}:/src" -w /src ubuntu:24.04 bash -c "dpkg --add-architecture i386 && apt-get update && apt-get install -y build-essential gcc-multilib g++-multilib libglx-dev libgl-dev libx11-dev:i386 libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxcb1-dev libxcb-keysyms1-dev libxcb-xinput-dev libxcb-xkb-dev && chmod +x third-party/common/linux/premake/premake5 && CMAKE_GENERATOR='Unix Makefiles' third-party/common/linux/premake/premake5 --file=premake5-deps.lua --64-build --32-build --all-ext --all-build --j=4 --clean --os=linux gmake && third-party/common/linux/premake/premake5 --file=premake5.lua --genproto --os=linux gmake && make -C build/project/gmake/linux -j4 config=release_x64 api_regular"
+```
+
+Use `config=release_x86` for 32-bit.
+
+## CI
+
+- `emu-pull-request.yml`: PRs targeting `dev` build Windows (vs2026 and vs2022), Linux, Linux ARM.
+- `emu-build-all-*.yml` / `emu-deps-*.yml`: reusable matrices and cached dependency builds.
+- `release.yml`: triggers on `release-*` tags only.
+
+## Extension points
+
+Find code by function name; line numbers drift with upstream merges. Most entry points hold
+`std::lock_guard<std::recursive_mutex> lock(global_mutex)`, so **a hook must never block**.
+
+### Startup and shutdown
+
+- `SteamAPI_Init` / `SteamAPI_Shutdown`: `dll/dll.cpp`
+- `Steam_Client::Steam_Client` / `~Steam_Client`: `dll/steam_client.cpp`. Creates settings, networking, overlay and
+  every interface. Best place for bridge start and stop
+- `DllMain`: `dll/base.cpp`, experimental Windows builds only. Never start or join threads there
+
+### ISteamUserStats (`Steam_User_Stats`, `dll/dll/steam_user_stats.h`)
+
+| API | Implementation | Where the state change happens |
+| --- | --- | --- |
+| `SetAchievement` | `steam_user_stats_achievements.cpp` | `set_achievement_internal`, in the "not yet earned" branch after `save_achievements()` |
+| `ClearAchievement` | same | `clear_achievement_internal`, after `save_achievements()` |
+| `IndicateAchievementProgress` | same | inside `old_progress != nCurProgress` |
+| `SetStat` (int, float) | `steam_user_stats_stats.cpp` | `set_stat_internal` (two overloads), after `store_data` succeeds |
+| `UpdateAvgRateStat` | same | `update_avg_rate_stat_internal` |
+| `ResetAllStats` | same | Clears achievements itself, **bypassing** `clear_achievement_internal` |
+| `StoreStats` | same | Only queues callbacks. Stats are already on disk |
+| `RequestCurrentStats` | same | Only queues `UserStatsReceived_t` |
+
+- Hook the `*_internal` functions, not the public methods: they also cover stat-triggered achievements and updates
+  pushed by a game server (`network_stats_updated`). The public methods return `true` for repeat unlocks.
+- `steam_user_stats.cpp` holds the old `CGameID` overloads, which forward to the methods above.
+- With `achievements_bypass=1`, `set_achievement_internal` returns early, before the state change.
+- Persisted to `<save dir>/<appid>/achievements.json` and `<save dir>/<appid>/stats/`.
+- `steam_gameserverstats.cpp` is the game server side and is a separate path.
+
+### ISteamUser and settings
+
+- `Steam_User` (`dll/steam_user.cpp`, `GetSteamID`); player name: `Steam_Friends::GetPersonaName`; language:
+  `Steam_Apps::GetCurrentGameLanguage`
+- `dll/settings_parser.cpp`: `create_localstorage_settings` is the entry point, `load_all_config_settings` merges inis
+  - `parse_account_name`: `configs.user.ini` `[user::general] account_name`
+  - `parse_user_steam_id`: `[user::general] account_steamid` (SteamID64)
+  - `parse_current_language`: `[user::general] language`
+  - `parse_steam_app_id`: env `SteamAppId` and related, then `steam_appid.txt`
+  - `configs.app.ini` (branch, DLC, app paths, cloud save dirs) is parsed here and in `settings_parser_ufs.cpp`
+- Values are stored in `Settings` (`dll/dll/settings.h`, `dll/settings.cpp`)
+- Precedence: the game's `steam_settings/` wins over the global `<save dir>/settings/`. With a local save path
+  (`GseSavePath` or `[user::saves] local_save_path`), that folder's `settings/` **overrides** the game's and the global
+  folder is ignored. A launcher that wants to force name, SteamID or language must account for this.
+
+### ISteamRemoteStorage and save paths
+
+- `Steam_Remote_Storage`: `dll/steam_remote_storage.cpp`
+  - Writes: `FileWrite`, `FileWriteAsync`, `FileWriteStreamClose`
+  - Reads: `FileRead`, `FileReadAsync` + `FileReadAsyncComplete`; also `FileDelete`
+- `Local_Storage`: `dll/local_storage.cpp`. The file has a no-op stub implementation first and the real one below it;
+  edit the right one
+  - `get_user_appdata_path`: `%APPDATA%` on Windows, `$XDG_DATA_HOME` or `~/.local/share` on Linux
+  - Root folder `GSE Saves`, changeable with `saves_folder_name`; `parse_local_save` handles overrides
+  - Remote files: `<save dir>/<appid>/remote/`
+- `Local_Storage::store_data` is shared with stats, so hook the `Steam_Remote_Storage` write sites instead
+
+### ISteamFriends rich presence and ISteamScreenshots
+
+- `Steam_Friends::SetRichPresence` / `ClearRichPresence`: `dll/steam_friends.cpp`. `SetRichPresence` only acts when a
+  value changes; a `NULL` value removes the key
+- `Steam_Screenshots` (`dll/steam_screenshots.cpp`): `WriteScreenshot`, `AddScreenshotToLibrary`, `TriggerScreenshot`,
+  `HookScreenshots`
+- Overlay hotkey captures go through `Steam_Overlay::process_captured_screenshots`, not `Steam_Screenshots`
+- All saved screenshots pass through `Local_Storage::save_screenshot` (`<save dir>/<appid>/screenshots/`)
+
+### Overlay
+
+- `overlay_experimental/steam_overlay.cpp`, header `overlay_experimental/overlay/steam_overlay.h` (which has an empty
+  stub class for non-`EMU_OVERLAY` builds)
+- Toasts: `AddAchievementNotification` → `post_achievement_notification` → `submit_notification`; drawn by
+  `build_notifications`
+- Renderer hooking: constructor, `SetupOverlay`, `renderer_hook_proc` (`InGameOverlay::DetectRenderer`, `StartHook`),
+  `UnSetupOverlay`
+- Suppression, `configs.overlay.ini` `[overlay::general]`:
+  - `enable_experimental_overlay=0` (the default) sets `disable_overlay`; no renderer hooks at all
+  - `disable_achievement_notification`, `disable_achievement_progress`, `disable_friend_notification` mute toasts only
+- Report events from `Steam_User_Stats`, never from the overlay: it returns early when disabled or not ready
+
+### Networking, matchmaking, relay
+
+- `dll/network.cpp`: `Networking` ctor, `send_announce_broadcasts`, `send_broadcasts`, `Run`. `DEFAULT_PORT` 47584
+- `dll/steam_networking.cpp` (`Steam_Networking`; `AllowP2PPacketRelay` is a no-op), `steam_networking_sockets.cpp`,
+  `steam_networking_messages.cpp`, `dll/steam_matchmaking.cpp` (`CreateLobby`, `JoinLobby`, `Callback`)
+- `configs.main.ini` `[main::connectivity]`: `listen_port`, `disable_networking`, `disable_lan_only`, `offline`,
+  `disable_lobby_creation`, `share_leaderboards_over_network`
+- `custom_broadcasts.txt` (global settings and `steam_settings/`) adds unicast/broadcast peers
+- There is no internet relay. Experimental Windows builds also detour `connect`/`sendto`/WinHTTP to stay LAN-only
+  unless `disable_lan_only=1` (`dll/base.cpp`)
+
+## Lapis code isolation rules
+
+1. All Lapis logic lives in `lapis_bridge/`: transport, queue, JSON, config. Nothing Lapis-specific elsewhere.
+2. Upstream files get only small hook calls, each marked:
+   ```cpp
+   lapis_bridge::on_achievement_unlocked(internal_name); // LAPIS: report unlock
+   ```
+   Multi-line edits use `// LAPIS-BEGIN: reason` and `// LAPIS-END`. Includes are marked too.
+3. A hook is one call with already-available values. No branching, formatting or state added to upstream code.
+4. Do not reformat, rename or refactor upstream code. Do not add members to upstream classes if a free function in
+   `lapis_bridge` can do it.
+5. The `lapis_bridge/` public header exposes plain types only (no Steam classes, no OS headers) and every function is
+   `noexcept`. The bridge never takes `global_mutex` and never calls back into the emulator.
+6. Build integration, marked `-- LAPIS:` in `premake5.lua`: add `"lapis_bridge/**"` to `common_files` and
+   `"lapis_bridge"` to `common_include`. `common_files` is used by both API builds, both steamclient builds and
+   `tool_lobby_connect`. Regenerate the solution afterwards.
+7. Add new workflow files (`lapis-*.yml`) instead of editing upstream workflows.
+8. `git grep -n "LAPIS"` must list every touch point in upstream files. Check it after each upstream merge.
+
+## Lapis IPC contract
+
+**Endpoint.** `LAPIS_BRIDGE_ENDPOINT` holds a bare name.
+
+| OS | Transport |
+| --- | --- |
+| Windows | Named pipe `\\.\pipe\<endpoint>` |
+| Linux | Unix domain stream socket `/tmp/<endpoint>` |
+
+- Lapis is the server; the emulator is the client.
+- Unset or empty variable: the bridge is a no-op (no thread, no handles). Behaviour matches upstream.
+- Reject names containing `/` or `\`, and names that overflow `sun_path` on Linux.
+
+**Framing.** UTF-8 JSON, one object per line, terminated by `\n`. Serialize with
+`nlohmann::json::dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)` so game-supplied bytes cannot throw.
+
+**Message shape** (proposed; confirm against the Lapis side before implementing):
+
+```json
+{"v":1,"type":"achievement.unlocked","ts":1796601600000,"appid":480,"pid":1234,"data":{"name":"ACH_WIN_ONE_GAME"}}
+```
+
+Proposed types: `session.start`, `session.end`, `achievement.unlocked`, `achievement.cleared`, `achievement.progress`,
+`stats.set`, `stats.stored`, `stats.reset`, `presence.set`, `presence.cleared`, `screenshot.saved`,
+`remote_storage.written`. Send 64-bit IDs (SteamID64) as strings. Send file names and sizes, never file contents.
+
+**Threading.**
+
+- Hooks only copy data into a bounded in-memory queue and return. No IO, connect or wait on the game thread.
+- One background writer thread owns the connection, serialization and writes.
+- Full queue: drop the oldest entry and count drops. Never block the producer.
+- Disconnected pipe: reconnect with backoff; the game is unaffected.
+- Writes must be cancellable (overlapped IO on Windows; non-blocking socket with `MSG_NOSIGNAL` on Linux, so no
+  `SIGPIPE`).
+- Shutdown flushes for a short bounded time only. `SteamAPI_Shutdown` may never be called, so do not depend on it.
+- No exception may escape the bridge.
+
+## Git workflow and releases
+
+- `dev`: integration branch and default. Work on `feature/*` or `lapis/*` branches and PR into `dev`.
+- `main`: release-ready only; updated by merging `dev`.
+- Upstream sync goes into `dev` through a branch, with a merge commit (no rebase, no squash):
+  ```powershell
+  git fetch upstream
+  ```
+  ```powershell
+  git switch -c sync/upstream dev
+  ```
+  ```powershell
+  git merge upstream/dev
+  ```
+- PRs go to `origin`, never to `upstream`, unless explicitly asked.
+- Release tags: `lapis-gbe-vMAJOR.MINOR.PATCH` (annotated, on `main`). Bump MAJOR for a breaking IPC change.
+- `release.yml` does not match these tags. A `lapis-release.yml` workflow is still needed to publish them.
+
+## Coding conventions
+
+- C++17, static runtime (`/MT`), `/permissive-`; must compile with MSVC and GCC/Clang.
+- `.editorconfig`: LF, UTF-8, 4 spaces for `.cpp`/`.h`, 2 elsewhere, 120 columns. `.bat` and `.sln` are CRLF.
+- `snake_case` for internal functions and members; Steam API methods keep SDK names and signatures exactly.
+- Log with `PRINT_DEBUG` (compiled out of release builds).
+- Guard overlay code with `EMU_OVERLAY`; Windows code with `__WINDOWS__`.
