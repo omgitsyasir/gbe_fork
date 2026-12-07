@@ -120,9 +120,15 @@ Use `config=release_x86` for 32-bit.
   `if: ${{ !cancelled() && (github.repository == 'Detanup01/gbe_fork' || github.event_name == 'workflow_dispatch') }}`
   marked `# LAPIS:`. On this fork they show as skipped instead of failing; a manual run still works. So PRs into
   `dev` here get no upstream CI. Re-check the guards after each upstream merge (`git grep -n "LAPIS" .github`).
-- **This fork has no `third-party/*` branches** (only `dev` and `main`). Upstream workflows check those out from the
-  current repo, so they cannot run here. The `lapis-gbe-*` workflows fetch them from `Detanup01/gbe_fork` at the
-  commits the submodules pin (`THIRD_PARTY_REPO`). Pushing those branches to `origin` would remove that dependency.
+- **`third-party/*` branches** (orphan branches the submodules point at) were mirrored from upstream to `origin` on
+  2026-12-07. The `lapis-gbe-*` workflows check them out from this repo (`THIRD_PARTY_REPO`) at the commits the
+  submodules pin, not at the branch tips. After an upstream merge that moves a submodule pointer, mirror them again:
+  ```powershell
+  git fetch upstream '+refs/heads/third-party/*:refs/remotes/upstream/third-party/*'
+  ```
+  ```powershell
+  git push origin 'refs/remotes/upstream/third-party/*:refs/heads/third-party/*'
+  ```
 - `lapis-gbe-deps.yml`: builds and caches `build/deps/{win/vs2022,linux/gmake}`. The key includes the pinned
   third-party commits and `hashFiles('premake5-deps.lua')`. Runs on pushes to `dev` touching deps, weekly (keeps the
   cache from 7-day eviction), on demand, and as a reusable step of the release. Tag runs restore caches made on `dev`;
