@@ -17,6 +17,7 @@
 
 #include "dll/steam_friends.h"
 #include "dll/dll.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 
 #define SEND_FRIEND_RATE 4.0
 
@@ -1041,12 +1042,14 @@ bool Steam_Friends::SetRichPresence( const char *pchKey, const char *pchValue )
         if (prev_value == (*us.mutable_rich_presence()).end() || prev_value->second != pchValue) {
             (*us.mutable_rich_presence())[pchKey] = pchValue;
             resend_friend_data();
+            lapis_bridge::on_presence_set(pchKey, pchValue); // LAPIS: report presence
         }
     } else {
         auto to_remove = us.mutable_rich_presence()->find(pchKey);
         if (to_remove != us.mutable_rich_presence()->end()) {
             us.mutable_rich_presence()->erase(to_remove);
             resend_friend_data();
+            lapis_bridge::on_presence_removed(pchKey); // LAPIS: report presence removal
         }
     }
 
@@ -1059,6 +1062,7 @@ void Steam_Friends::ClearRichPresence()
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     us.mutable_rich_presence()->clear();
     resend_friend_data();
+    lapis_bridge::on_presence_cleared(); // LAPIS: report presence clear
     
 }
 

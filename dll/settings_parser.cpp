@@ -23,6 +23,7 @@
 #include "dll/settings_parser.h"
 #include "dll/settings_parser_ufs.h"
 #include "dll/base64.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 
 
 constexpr const static char config_ini_app[]     = "configs.app.ini";
@@ -2144,6 +2145,7 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
     
     std::string save_path(Local_Storage::get_user_appdata_path());
     bool local_save = parse_local_save(save_path);
+    lapis_bridge::override_save_root(save_path); // LAPIS: LAPIS_REMOTE_STORAGE_DIR
     PRINT_DEBUG("program path: '%s', base path for saves: '%s'", program_path.c_str(), save_path.c_str());
 
     Local_Storage *local_storage = new Local_Storage(save_path);
@@ -2160,8 +2162,10 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
     uint16 port = parse_listen_port(local_storage);
     // Acount name
     std::string name(parse_account_name(local_storage));
+    lapis_bridge::override_player_name(name); // LAPIS: LAPIS_PLAYER_NAME
     // Steam ID
     CSteamID user_id = parse_user_steam_id(local_storage);
+    user_id = CSteamID((uint64)lapis_bridge::override_steam_id(user_id.ConvertToUint64())); // LAPIS: LAPIS_STEAM_ID
     
     // Alt Steam ID for savegame system
     CSteamID alt_steamid = parse_alt_steam_id(local_storage);
@@ -2169,6 +2173,7 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
 
     // Language
     std::string requested_language(parse_current_language(local_storage));
+    lapis_bridge::override_language(requested_language); // LAPIS: LAPIS_LANGUAGE
     std::string language = requested_language; // creating a copy for the game language
     
     // Supported languages

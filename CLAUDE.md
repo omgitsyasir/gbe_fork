@@ -5,7 +5,8 @@ bridge**: the emulator reports game events to an external Lapis process over loc
 
 - `origin` = `omgitsyasir/gbe_fork`, `upstream` = `Detanup01/gbe_fork`
 - Default branch: `dev`
-- `lapis_bridge/` does not exist yet. The sections below about it are the design to follow when building it.
+- `lapis_bridge/` (Slice 1) reports achievements, stats, rich presence and screenshots, and applies the `LAPIS_*`
+  environment overrides. End-to-end test: `tests/lapis_bridge/pipe_harness.ps1` (usage in its header).
 
 ## Repository layout
 
@@ -228,29 +229,55 @@ Find code by function name; line numbers drift with upstream merges. Most entry 
 
 ## Lapis IPC contract
 
-**Endpoint.** `LAPIS_BRIDGE_ENDPOINT` holds a bare name.
+**Endpoint.** `LAPIS_BRIDGE_ENDPOINT` holds a bare name (Lapis default `lapis-bridge-{gameId}`). Resolution mirrors
+Lapis's `NamedPipeBridge.NormalizeName` and `UnixSocketBridge.ResolvePath`:
 
 | OS | Transport |
 | --- | --- |
-| Windows | Named pipe `\\.\pipe\<endpoint>` |
-| Linux | Unix domain stream socket `/tmp/<endpoint>` |
+| Windows | Named pipe `\\.\pipe\<endpoint>`; a full `\\.\pipe\name` value is accepted |
+| Linux | Unix domain stream socket. A rooted path is used as is; otherwise `$XDG_RUNTIME_DIR` (then `$TMPDIR`, then `/tmp`) + name, with `.sock` added when the name has no extension |
 
 - Lapis is the server; the emulator is the client.
 - Unset or empty variable: the bridge is a no-op (no thread, no handles). Behaviour matches upstream.
-- Reject names containing `/` or `\`, and names that overflow `sun_path` on Linux.
+- Reject bare names containing `/` or `\`, and paths that overflow `sun_path` on Linux.
 
 **Framing.** UTF-8 JSON, one object per line, terminated by `\n`. Serialize with
 `nlohmann::json::dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)` so game-supplied bytes cannot throw.
 
-**Message shape** (proposed; confirm against the Lapis side before implementing):
+**Message shape** (v1, implemented in `lapis_bridge.cpp`). Envelope on every line:
+`{"v":1,"type":"...","ts":<unix ms>,"appId":<uint>,"pid":<uint>,"data":{...}}`.
+
+Lapis's launcher (`BridgePayloadMapper`) reads each line through the profile's `fieldMappings`, defaulting to
+`$.apiName` and `$.unlockedAt` (unix s or ms, or ISO 8601), and treats **every line with a top-level `apiName` as an
+unlock**. So only `achievement.unlocked` has top-level `apiName`/`unlockedAt`; everything else lives under `data`.
+Lapis consumes unlocks only for now; it ignores the other types until it maps them.
 
 ```json
-{"v":1,"type":"achievement.unlocked","ts":1796601600000,"appid":480,"pid":1234,"data":{"name":"ACH_WIN_ONE_GAME"}}
+{"v":1,"type":"achievement.unlocked","ts":1796668119729,"appId":480,"pid":22968,"apiName":"ACH_WIN_ONE_GAME","unlockedAt":1796668119,"data":{"apiName":"ACH_WIN_ONE_GAME","unlocked":true,"unlockedAt":1796668119}}
 ```
 
-Proposed types: `session.start`, `session.end`, `achievement.unlocked`, `achievement.cleared`, `achievement.progress`,
-`stats.set`, `stats.stored`, `stats.reset`, `presence.set`, `presence.cleared`, `screenshot.saved`,
-`remote_storage.written`. Send 64-bit IDs (SteamID64) as strings. Send file names and sizes, never file contents.
+| `type` | `data` |
+| --- | --- |
+| `session.start` | `steamId` (string), `playerName`, `language` |
+| `session.end` | `dropped` (events lost to a full queue this session) |
+| `achievement.unlocked` | `apiName`, `unlocked: true`, `unlockedAt` |
+| `achievement.cleared` | `apiName`, `unlocked: false` |
+| `achievement.progress` | `apiName`, `unlocked: false`, `current`, `max` |
+| `stats.set` | `name` (lower-cased), `statType` (`int`, `float`, `avgrate`), `value` |
+| `stats.reset` | `achievementsToo` (the achievements it clears send no `achievement.cleared`) |
+| `presence.set` | `key`, `value` |
+| `presence.cleared` | `key` (one key removed), or `all: true` (`ClearRichPresence`) |
+| `screenshot.saved` | `file` (name only), `width`, `height` |
+| `bridge.dropped` | `count` (sent before the next batch after drops) |
+
+Send 64-bit IDs (SteamID64) as strings. Send file names and sizes, never file contents. Not sent yet:
+`stats.stored`, `remote_storage.written`.
+
+**Environment overrides** (independent of `LAPIS_BRIDGE_ENDPOINT`; applied in `create_localstorage_settings`, so
+they win over every ini): `LAPIS_PLAYER_NAME`, `LAPIS_STEAM_ID` (decimal SteamID64 of an individual account, else
+ignored), `LAPIS_LANGUAGE` (lower-cased), `LAPIS_REMOTE_STORAGE_DIR` (replaces the whole save root, so `remote/`,
+achievements, stats and screenshots go under `<dir>/<appid>/`). Lapis does not set these by default; add them to the
+Bridge Profile's environment variables.
 
 **Threading.**
 

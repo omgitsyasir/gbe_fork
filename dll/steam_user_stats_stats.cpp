@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_user_stats.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 #include <random>
 
 
@@ -137,6 +138,7 @@ Steam_User_Stats::InternalSetResult<int32> Steam_User_Stats::set_stat_internal( 
 
     if (local_storage->store_data(Local_Storage::stats_storage_folder, stat_name, (char* )&nData, sizeof(nData)) == sizeof(nData)) {
         stats_cache_int[stat_name] = nData;
+        lapis_bridge::on_stat_int(stat_name, nData); // LAPIS: report stat
         result.success = true;
         result.notify_server = !settings->disable_sharing_stats_with_gameserver;
         return result;
@@ -211,6 +213,7 @@ Steam_User_Stats::InternalSetResult<std::pair<StatInfo::Stat_Type, float>> Steam
 
     if (local_storage->store_data(Local_Storage::stats_storage_folder, stat_name, (char* )&fData, sizeof(fData)) == sizeof(fData)) {
         stats_cache_float[stat_name] = fData;
+        lapis_bridge::on_stat_float(stat_name, fData); // LAPIS: report stat
         result.success = true;
         result.notify_server = !settings->disable_sharing_stats_with_gameserver;
         return result;
@@ -264,6 +267,7 @@ Steam_User_Stats::InternalSetResult<std::pair<StatInfo::Stat_Type, float>> Steam
 
     if (local_storage->store_data(Local_Storage::stats_storage_folder, stat_name, data, sizeof(data)) == sizeof(data)) {
         stats_cache_float[stat_name] = average;
+        lapis_bridge::on_stat_avg_rate(stat_name, average); // LAPIS: report stat
         result.success = true;
         result.notify_server = !settings->disable_sharing_stats_with_gameserver;
         return result;
@@ -588,6 +592,7 @@ bool Steam_User_Stats::ResetAllStats( bool bAchievementsToo )
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
     clear_stats_internal(); // this will save stats to disk if necessary
+    lapis_bridge::on_stats_reset(bAchievementsToo); // LAPIS: report reset
     if (!settings->disable_sharing_stats_with_gameserver) {
         for (const auto &stat : settings->getStats()) {
             std::string stat_name(common_helpers::to_lower(stat.first));

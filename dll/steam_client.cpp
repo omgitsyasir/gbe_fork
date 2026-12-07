@@ -18,6 +18,7 @@
 #include "dll/steam_client.h"
 #include "dll/settings_parser.h"
 #include "dll/dll.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 
 
 // Returns true if the game window is the currently focused foreground window.
@@ -70,6 +71,7 @@ Steam_Client::Steam_Client()
 {
     PRINT_DEBUG("start ----------");
     uint32 appid = create_localstorage_settings(&settings_client, &settings_server, &local_storage);
+    lapis_bridge::start(appid, settings_client->get_local_steam_id().ConvertToUint64(), settings_client->get_local_name(), settings_client->get_language()); // LAPIS: start bridge
     local_storage->update_save_filenames(Local_Storage::remote_storage_folder);
 
     background_thread = new common_helpers::KillableWorker(
@@ -198,6 +200,8 @@ Steam_Client::Steam_Client()
 
 Steam_Client::~Steam_Client()
 {
+    lapis_bridge::stop(); // LAPIS: flush and stop bridge
+
     #define DEL_INST(_obj_ins) do if (_obj_ins) { delete _obj_ins; _obj_ins = nullptr; } while(0)
 
     // background thread first to avoid unwanted racing

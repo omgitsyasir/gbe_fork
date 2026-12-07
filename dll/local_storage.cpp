@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/local_storage.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 
 #if defined(__WINDOWS__)
 // NOTE: stb_image_write
@@ -933,7 +934,7 @@ bool Local_Storage::save_screenshot(std::string const& image_path, uint8_t* img_
     std::string screenshot_path(save_directory + appid + screenshots_folder + PATH_SEPARATOR);
     create_directory(screenshot_path);
     screenshot_path += image_path;
-    return stbi_write_png(screenshot_path.c_str(), width, height, channels, img_ptr, 0) == 1;
+    return lapis_bridge::on_screenshot_saved(image_path, width, height, stbi_write_png(screenshot_path.c_str(), width, height, channels, img_ptr, 0) == 1); // LAPIS: report screenshot
 }
 
 std::string Local_Storage::sanitize_string(std::string name)

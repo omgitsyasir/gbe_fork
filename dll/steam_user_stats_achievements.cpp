@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_user_stats.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 #include <random>
 
 
@@ -221,6 +222,7 @@ Steam_User_Stats::InternalSetResult<bool> Steam_User_Stats::set_achievement_inte
                 std::chrono::duration_cast<std::chrono::duration<uint32>>(std::chrono::system_clock::now().time_since_epoch()).count();
 
             save_achievements();
+            lapis_bridge::on_achievement_unlocked(internal_name); // LAPIS: report unlock
 
             result.notify_server = !settings->disable_sharing_stats_with_gameserver;
 
@@ -275,6 +277,7 @@ Steam_User_Stats::InternalSetResult<bool> Steam_User_Stats::clear_achievement_in
             user_achievements[internal_name]["earned"] = false;
             user_achievements[internal_name]["earned_time"] = static_cast<uint32>(0);
             save_achievements();
+            lapis_bridge::on_achievement_cleared(internal_name); // LAPIS: report clear
 
             result.notify_server = !settings->disable_sharing_stats_with_gameserver;
 
@@ -568,6 +571,7 @@ bool Steam_User_Stats::IndicateAchievementProgress( const char *pchName, uint32 
             user_achievements[actual_ach_name]["max_progress"] = nMaxProgress;
             
             save_achievements();
+            lapis_bridge::on_achievement_progress(actual_ach_name, nCurProgress, nMaxProgress); // LAPIS: report progress
             
             overlay->AddAchievementNotification(actual_ach_name, user_achievements[actual_ach_name], true);
         }

@@ -242,6 +242,7 @@ local common_include = {
     'crash_printer',
     'sdk',
     "overlay_experimental",
+    "lapis_bridge", -- LAPIS: bridge public header
 }
 
 local x32_deps_include = {
@@ -311,6 +312,8 @@ local common_files = {
     "helpers/common_helpers.cpp", "helpers/common_helpers/**",
     -- helpers/dbg_log
     "helpers/dbg_log.cpp", "helpers/dbg_log/**",
+    -- LAPIS: lapis_bridge/
+    "lapis_bridge/**",
 }
 
 local overlay_files = {
