@@ -28,6 +28,120 @@ This project depends on many third-party libraries and tools, credits to them fo
 
 ---
 
+<!-- LAPIS-BEGIN: Lapis bridge reference -->
+# Lapis v2 IPC Bridge & Environment Reference
+
+This fork adds a **Lapis bridge** (`lapis_bridge/`): the emulator reports game events to an external Lapis process
+over local IPC and accepts commands back on the same connection. Everything is driven by environment variables
+and JSON lines, so launcher and overlay features need no C++ rebuild. Without `LAPIS_BRIDGE_ENDPOINT` the bridge
+starts no thread and opens nothing; the environment overrides below work either way.
+
+## Transport
+
+Lapis is the server, the emulator the client. `LAPIS_BRIDGE_ENDPOINT` holds the endpoint name; Lapis's default is
+`lapis-bridge-{gameId}`, built from its own game id (the emulator itself reads only `LAPIS_BRIDGE_ENDPOINT`).
+
+| OS | Endpoint |
+| --- | --- |
+| Windows | Named pipe `\\.\pipe\<endpoint>` (a full `\\.\pipe\name` value is accepted). Create it `PipeDirection.InOut` to send commands |
+| Linux | Unix domain stream socket. A path starting with `/` is used as is; otherwise `$XDG_RUNTIME_DIR/<endpoint>` (else `$TMPDIR`, else `/tmp`), with `.sock` added when the name has no extension |
+
+Names containing `/` or `\` are rejected. The emulator reconnects with backoff (100 ms to 5 s) and repeats
+`session.start` on every new connection; events wait in a bounded queue (1024, oldest dropped) meanwhile.
+
+**Framing:** UTF-8 JSON, one object per line, `\n` terminated, in both directions.
+
+## Environment overrides
+
+Applied at startup over every `steam_settings` ini. Blank values are ignored.
+
+| Variable | Effect |
+| --- | --- |
+| `LAPIS_BRIDGE_ENDPOINT` | Enables the bridge (see Transport) |
+| `LAPIS_PLAYER_NAME` | Persona name |
+| `LAPIS_STEAM_ID` | Decimal SteamID64 of an individual account; anything else keeps the configured ID |
+| `LAPIS_LANGUAGE` | Game language (lower-cased) |
+| `LAPIS_SAVE_DIR` | Save root: `remote/`, achievements, stats and screenshots go under `<dir>/<appid>/`. `LAPIS_REMOTE_STORAGE_DIR` is an older name, used only when this is unset |
+| `LAPIS_SUPPRESS_EMULATOR_OVERLAY` | `1` disables the emulator's own overlay (experimental builds): no renderer hooks, no toasts |
+| `LAPIS_PRIMARY_CONTROLLER` | Pins Player 1: a slot `0`..`3`, or a case-insensitive substring of a controller identity such as `045e:02ea microsoft xbox gamepad` (`vid:pid vendor type`; Windows only, needs `xinput1_4.dll`). `GetConnectedControllers` lists it first |
+| `LAPIS_ISOLATE_CONTROLLER` | `1` lists only the primary controller (none while it is unplugged), so virtual pads (Moonlight, ViGEm) cannot take Player 1 |
+| `LAPIS_UNLOCK_ALL_DLC` | `0` locks DLCs not listed in `configs.app.ini` (`unlock_all=0`); `1` unlocks all |
+
+Notes: ViGEm virtual pads report the Xbox 360 IDs `045e:028e`, so match a real pad by its own IDs (for example
+`045e:0b12` for an Xbox Series pad) or pin a slot. On Linux only slot numbers can be pinned.
+
+## Outbound events (emulator → Lapis)
+
+Every line carries the envelope `{"v":2,"type":"...","ts":<unix ms>,"appId":<uint>,"pid":<uint>,"data":{...}}`.
+Only `achievement.unlocked` has the top-level `apiName` / `unlockedAt` that Lapis's default field mappings read.
+
+```jsonc
+{"v":2,"type":"session.start","ts":1796668119729,"appId":480,"pid":22968,"data":{"steamId":"76561197960287930","playerName":"Player","language":"english"}}
+{"v":2,"type":"session.end","ts":1796668119729,"appId":480,"pid":22968,"data":{"dropped":0}}
+{"v":2,"type":"achievement.unlocked","ts":1796668119729,"appId":480,"pid":22968,"apiName":"ACH_WIN","unlockedAt":1796668119,"data":{"apiName":"ACH_WIN","unlocked":true,"unlockedAt":1796668119}}
+{"v":2,"type":"achievement.cleared","ts":1796668119729,"appId":480,"pid":22968,"data":{"apiName":"ACH_WIN","unlocked":false}}
+{"v":2,"type":"achievement.progress","ts":1796668119729,"appId":480,"pid":22968,"data":{"apiName":"ACH_TRAVEL","unlocked":false,"current":3,"max":10}}
+{"v":2,"type":"stat.update","ts":1796668119729,"appId":480,"pid":22968,"data":{"name":"numgames","value":5,"statType":"int"}}
+{"v":2,"type":"stats.reset","ts":1796668119729,"appId":480,"pid":22968,"data":{"achievementsToo":true}}
+{"v":2,"type":"presence.update","ts":1796668119729,"appId":480,"pid":22968,"data":{"key":"status","value":"In menu"}}
+{"v":2,"type":"presence.clear","ts":1796668119729,"appId":480,"pid":22968,"data":{"key":"status"}}
+{"v":2,"type":"presence.clear","ts":1796668119729,"appId":480,"pid":22968,"data":{}}
+{"v":2,"type":"cloud.file","ts":1796668119729,"appId":480,"pid":22968,"data":{"op":"write","path":"slot1.sav","bytes":15}}
+{"v":2,"type":"cloud.file","ts":1796668119729,"appId":480,"pid":22968,"data":{"op":"delete","path":"slot1.sav"}}
+{"v":2,"type":"screenshot.saved","ts":1796668119729,"appId":480,"pid":22968,"data":{"file":"20261208_101500_1.png","width":1920,"height":1080}}
+{"v":2,"type":"bridge.dropped","ts":1796668119729,"appId":480,"pid":22968,"data":{"count":12}}
+{"v":2,"type":"pong","ts":1796668119729,"appId":480,"pid":22968,"data":{}}
+```
+
+| `type` | When |
+| --- | --- |
+| `session.start` / `session.end` | Startup and every reconnection / shutdown (`dropped`: events lost to a full queue) |
+| `achievement.unlocked` / `.cleared` / `.progress` | The game unlocks, clears or reports progress (not when applying a Lapis command) |
+| `stat.update` | `SetStat` (int, float) and `UpdateAvgRateStat`. Stat names are lower-cased. An unchanged value sends nothing; at most one line per stat every 500 ms, the latest value is sent when the window ends |
+| `stats.reset` | `ResetAllStats`; the achievements it clears send no `achievement.cleared` |
+| `presence.update` | `SetRichPresence` with a new value; repeats of the current value send nothing |
+| `presence.clear` | `data.key`: one key removed (`SetRichPresence` with `NULL`). `data: {}`: `ClearRichPresence` (a repeat sends nothing) |
+| `cloud.file` | Successful `FileWrite`, `FileWriteAsync`, `FileWriteStreamClose` (`op: write`, `bytes`) and `FileDelete` (`op: delete`). Names and sizes only, never contents |
+| `screenshot.saved` | A screenshot file was written (name only) |
+| `bridge.dropped` | Sent before the next batch after queue overflow |
+| `pong` | Answers `ping` |
+
+64-bit IDs are strings.
+
+## Inbound commands (Lapis → emulator)
+
+Lines must carry `"v":2`. Unparsable lines, unknown types, invalid fields and lines over 1 MiB are ignored.
+
+```jsonc
+{"v":2,"type":"ping"}
+{"v":2,"type":"state.sync","unlocked":["ACH_WIN","ACH_TRAVEL"]}
+{"v":2,"type":"achievement.unlock","apiName":"ACH_WIN"}
+{"v":2,"type":"achievement.reset","apiName":"ACH_WIN"}
+{"v":2,"type":"achievement.reset","apiName":"*"}
+{"v":2,"type":"overlay.state","active":true}
+{"v":2,"type":"screenshot.trigger"}
+{"v":2,"type":"controller.primary","index":0,"isolate":true}
+{"v":2,"type":"controller.primary","match":"045e:0b12"}
+{"v":2,"type":"controller.primary","index":null,"isolate":false}
+```
+
+| Command | Effect |
+| --- | --- |
+| `ping` | Answered with `pong` at once by the bridge's I/O thread |
+| `state.sync` | Unlocks every listed achievement |
+| `achievement.unlock` | Unlocks one achievement |
+| `achievement.reset` | Clears one achievement; `"*"` clears all of them |
+| `overlay.state` | Fires `GameOverlayActivated_t` with `m_bActive = active`, so games pause and release the cursor while an external overlay is open |
+| `screenshot.trigger` | Calls `ISteamScreenshots::TriggerScreenshot()`: `ScreenshotRequested_t` when the game hooks screenshots, else the emulator overlay's capture (experimental builds) |
+| `controller.primary` | Live change of `LAPIS_PRIMARY_CONTROLLER` / `LAPIS_ISOLATE_CONTROLLER`: `index` (0..3, `null` or `-1` clears the pin), `match` (identity substring), `isolate` (bool). Omitted fields keep their value; applied at once |
+
+Achievement, overlay and screenshot commands are queued (16384 max) and applied in order on the game's next
+`SteamAPI_RunCallbacks`, through the emulator's own code paths: unlocks are saved to `achievements.json`, unknown
+names are ignored, and nothing is echoed back. A game that never calls `SteamAPI_RunCallbacks` never applies them.
+<!-- LAPIS-END -->
+
+---
+
 # How to use the emu
 * **Always generate the interfaces file using the `generate_interfaces` tool.**
 * **If things don't work, try the `ColdClientLoader` setup.**

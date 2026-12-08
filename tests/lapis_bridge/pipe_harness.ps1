@@ -15,8 +15,11 @@
    drop    listener closes the first connection after one line (tests reconnect, resend and the repeated
            session.start on the new connection)
    inert   LAPIS_BRIDGE_ENDPOINT unset: nothing may connect
-   duplex  listener sends v2 commands (ping, state.sync, achievement.unlock, achievement.reset) and checks they are
-           applied without echo; also uses LAPIS_SAVE_DIR and LAPIS_SUPPRESS_EMULATOR_OVERLAY
+   duplex  listener sends v2 commands (ping, state.sync, achievement.unlock, achievement.reset, overlay.state,
+           screenshot.trigger, controller.primary) and checks they are applied without echo, reading callbacks through
+           manual dispatch; also uses LAPIS_SAVE_DIR, LAPIS_SUPPRESS_EMULATOR_OVERLAY, LAPIS_UNLOCK_ALL_DLC=0 and
+           LAPIS_PRIMARY_CONTROLLER / LAPIS_ISOLATE_CONTROLLER
+  The other scenarios also check stat.update dedup and rate limit, presence dedup and cloud.file.
 
   Exit code 0 when every check passes. All files go to a temporary folder, removed afterwards unless -Keep.
 
@@ -75,8 +78,11 @@ if ($Scenario -eq 'duplex') {
   $env:LAPIS_SAVE_DIR = $saves
   $env:LAPIS_REMOTE_STORAGE_DIR = Join-Path $work 'wrong-saves'
   $env:LAPIS_SUPPRESS_EMULATOR_OVERLAY = '1'
+  $env:LAPIS_UNLOCK_ALL_DLC = '0'
+  $env:LAPIS_PRIMARY_CONTROLLER = '045e'
+  $env:LAPIS_ISOLATE_CONTROLLER = '1'
 } else {
-  Remove-Item Env:LAPIS_SAVE_DIR, Env:LAPIS_SUPPRESS_EMULATOR_OVERLAY -ErrorAction SilentlyContinue
+  Remove-Item Env:LAPIS_SAVE_DIR, Env:LAPIS_SUPPRESS_EMULATOR_OVERLAY, Env:LAPIS_UNLOCK_ALL_DLC, Env:LAPIS_PRIMARY_CONTROLLER, Env:LAPIS_ISOLATE_CONTROLLER -ErrorAction SilentlyContinue
   $env:LAPIS_REMOTE_STORAGE_DIR = $saves
 }
 if ($Scenario -eq 'inert') { Remove-Item Env:LAPIS_BRIDGE_ENDPOINT -ErrorAction SilentlyContinue }
@@ -193,12 +199,18 @@ public static class FlatSteam
   [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_Init();
   [DllImport(Dll, CallingConvention = CC)] public static extern void SteamAPI_Shutdown();
   [DllImport(Dll, CallingConvention = CC)] public static extern void SteamAPI_RunCallbacks();
+  [DllImport(Dll, CallingConvention = CC)] public static extern int SteamAPI_GetHSteamPipe();
+  [DllImport(Dll, CallingConvention = CC)] public static extern void SteamAPI_ManualDispatch_Init();
+  [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ManualDispatch_GetNextCallback(int pipe, IntPtr msg);
+  [DllImport(Dll, CallingConvention = CC)] public static extern void SteamAPI_ManualDispatch_FreeLastCallback(int pipe);
 
   [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamUser_v023();
   [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamFriends_v018();
   [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamApps_v008();
   [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamUserStats_v013();
   [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamScreenshots_v003();
+  [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamRemoteStorage_v016();
+  [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamInput_v006();
 
   [DllImport(Dll, CallingConvention = CC)] public static extern ulong SteamAPI_ISteamUser_GetSteamID(IntPtr self);
   [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_ISteamFriends_GetPersonaName(IntPtr self);
@@ -217,6 +229,15 @@ public static class FlatSteam
   [DllImport(Dll, CallingConvention = CC)] public static extern void SteamAPI_ISteamFriends_ClearRichPresence(IntPtr self);
 
   [DllImport(Dll, CallingConvention = CC)] public static extern uint SteamAPI_ISteamScreenshots_WriteScreenshot(IntPtr self, byte[] rgb, uint size, int width, int height);
+  [DllImport(Dll, CallingConvention = CC)] public static extern void SteamAPI_ISteamScreenshots_HookScreenshots(IntPtr self, [MarshalAs(UnmanagedType.I1)] bool hook);
+
+  [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamRemoteStorage_FileWrite(IntPtr self, string name, byte[] data, int size);
+  [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamRemoteStorage_FileDelete(IntPtr self, string name);
+
+  [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamApps_BIsDlcInstalled(IntPtr self, uint appId);
+
+  [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamInput_Init(IntPtr self, [MarshalAs(UnmanagedType.I1)] bool explicitRunFrame);
+  [DllImport(Dll, CallingConvention = CC)] public static extern int SteamAPI_ISteamInput_GetConnectedControllers(IntPtr self, ulong[] handles);
 
   public static string Utf8(IntPtr p)
   {
@@ -253,11 +274,31 @@ function Get-Achieved([IntPtr]$stats, [string]$name) {
   return $achieved
 }
 
-# pumps SteamAPI_RunCallbacks (which applies queued Lapis commands) until $done is true
+# callbacks seen through manual dispatch (duplex only): "<id>" or "<id>:<first byte>"
+$callbacks = New-Object System.Collections.Generic.List[string]
+$manualDispatch = $false
+$callbackMsg = [Runtime.InteropServices.Marshal]::AllocHGlobal(32)
+
+# runs callbacks (which applies queued Lapis commands); under manual dispatch also records the callbacks fired
+function Invoke-Callbacks {
+  if (-not $manualDispatch) { [FlatSteam]::SteamAPI_RunCallbacks(); return }
+  $pipe = [FlatSteam]::SteamAPI_GetHSteamPipe()
+  # CallbackMsg_t: int user, int id, uint8* param, int size; the pointer sits at offset 8 on x86 and x64
+  while ([FlatSteam]::SteamAPI_ManualDispatch_GetNextCallback($pipe, $callbackMsg)) {
+    $id = [Runtime.InteropServices.Marshal]::ReadInt32($callbackMsg, 4)
+    $param = [Runtime.InteropServices.Marshal]::ReadIntPtr($callbackMsg, 8)
+    $size = [Runtime.InteropServices.Marshal]::ReadInt32($callbackMsg, 8 + [IntPtr]::Size)
+    if ($size -gt 0 -and $param -ne [IntPtr]::Zero) { $callbacks.Add("${id}:$([Runtime.InteropServices.Marshal]::ReadByte($param))") }
+    else { $callbacks.Add("$id") }
+    [FlatSteam]::SteamAPI_ManualDispatch_FreeLastCallback($pipe)
+  }
+}
+
+# pumps callbacks until $done is true
 function Wait-Applied([scriptblock]$done, [int]$timeoutMs) {
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
-    [FlatSteam]::SteamAPI_RunCallbacks()
+    Invoke-Callbacks
     if (& $done) { return $true }
     Start-Sleep -Milliseconds 20
   }
@@ -288,11 +329,18 @@ try {
   $apps = [FlatSteam]::SteamAPI_SteamApps_v008()
   $stats = [FlatSteam]::SteamAPI_SteamUserStats_v013()
   $shots = [FlatSteam]::SteamAPI_SteamScreenshots_v003()
+  $remote = [FlatSteam]::SteamAPI_SteamRemoteStorage_v016()
+  $steamInput = [FlatSteam]::SteamAPI_SteamInput_v006()
 
   # environment overrides
   Check ([FlatSteam]::Utf8([FlatSteam]::SteamAPI_ISteamFriends_GetPersonaName($friends)) -eq $expectedName) 'LAPIS_PLAYER_NAME overrides GetPersonaName'
   Check ([FlatSteam]::SteamAPI_ISteamUser_GetSteamID($user) -eq $expectedId) 'LAPIS_STEAM_ID overrides GetSteamID'
   Check ([FlatSteam]::Utf8([FlatSteam]::SteamAPI_ISteamApps_GetCurrentGameLanguage($apps)) -eq 'german') 'LAPIS_LANGUAGE overrides GetCurrentGameLanguage (lower-cased)'
+  if ($Scenario -eq 'duplex') {
+    Check (-not [FlatSteam]::SteamAPI_ISteamApps_BIsDlcInstalled($apps, 12345)) 'LAPIS_UNLOCK_ALL_DLC=0 locks DLC'
+  } else {
+    Check ([FlatSteam]::SteamAPI_ISteamApps_BIsDlcInstalled($apps, 12345)) 'without LAPIS_UNLOCK_ALL_DLC every DLC stays unlocked'
+  }
 
   if ($Scenario -eq 'drop') {
     # let session.start go alone, so the listener's drop loses nothing else
@@ -301,6 +349,8 @@ try {
   }
 
   if ($Scenario -eq 'duplex') {
+    [FlatSteam]::SteamAPI_ManualDispatch_Init()
+    $manualDispatch = $true
     Check (Wait-Lines $listener { param($s) $s.Count -ge 1 } 5000) 'session.start arrives'
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -330,6 +380,34 @@ try {
     Check (Wait-Applied { -not (Get-Achieved $stats 'ACH_WIN_ONE_GAME') -and -not (Get-Achieved $stats 'ACH_TRAVEL_FAR_ACCUM') } 3000) 'achievement.reset "*" clears every achievement'
     Check ((Get-EarnedOnDisk 'ACH_WIN_ONE_GAME') -eq $false -and (Get-EarnedOnDisk 'ACH_TRAVEL_FAR_ACCUM') -eq $false) 'achievement.reset "*" persisted to achievements.json'
 
+    # overlay.state fires GameOverlayActivated_t (k_iCallback 331, first byte m_bActive); a non-boolean is ignored
+    $null = $listener.Send('{"v":2,"type":"overlay.state","active":"yes"}')
+    $null = $listener.Send('{"v":2,"type":"overlay.state","active":true}')
+    $null = $listener.Send('{"v":2,"type":"overlay.state","active":false}')
+    Check (Wait-Applied { @($callbacks | Where-Object { $_ -like '331:*' }).Count -ge 2 } 3000) 'overlay.state fires GameOverlayActivated_t'
+    Invoke-Callbacks
+    $overlay = @($callbacks | Where-Object { $_ -like '331:*' })
+    Check (($overlay -join ',') -eq '331:1,331:0') "GameOverlayActivated_t m_bActive follows the commands ($($overlay -join ', '))"
+
+    # screenshot.trigger with screenshots hooked by the game fires ScreenshotRequested_t (2302)
+    [FlatSteam]::SteamAPI_ISteamScreenshots_HookScreenshots($shots, $true)
+    $null = $listener.Send('{"v":2,"type":"screenshot.trigger"}')
+    Check (Wait-Applied { @($callbacks | Where-Object { $_ -like '2302*' }).Count -ge 1 } 3000) 'screenshot.trigger fires ScreenshotRequested_t'
+
+    # controller.primary: bad fields are ignored; with no pad matching (or none at all) isolation hides every pad
+    $null = [FlatSteam]::SteamAPI_ISteamInput_Init($steamInput, $false)
+    $handles = New-Object UInt64[] 16
+    $null = $listener.Send('{"v":2,"type":"controller.primary","index":"x","isolate":1}')
+    $null = $listener.Send('{"v":2,"type":"controller.primary","match":"no-such-pad-zzzz","isolate":true}')
+    $null = $listener.Send('{"v":2,"type":"ping"}')
+    $null = Wait-Lines $listener { param($s) @($s | Where-Object { $_ -like '*"pong"*' }).Count -ge 2 } 2000
+    Check ([FlatSteam]::SteamAPI_ISteamInput_GetConnectedControllers($steamInput, $handles) -eq 0) 'controller.primary isolation with no matching pad hides every controller'
+    $null = $listener.Send('{"v":2,"type":"controller.primary","index":null,"isolate":false}')
+    $null = $listener.Send('{"v":2,"type":"ping"}')
+    $null = Wait-Lines $listener { param($s) @($s | Where-Object { $_ -like '*"pong"*' }).Count -ge 3 } 2000
+    $count = [FlatSteam]::SteamAPI_ISteamInput_GetConnectedControllers($steamInput, $handles)
+    Write-Host "  info  $count physical XInput controller(s) visible after clearing the pin"
+
     # the game's own unlock is still reported: muting is limited to applying commands
     $null = [FlatSteam]::SteamAPI_ISteamUserStats_SetAchievement($stats, 'ACH_TRAVEL_FAR_ACCUM')
     Check (Wait-Lines $listener { param($s) @($s | Where-Object { $_ -like '*"achievement.unlocked"*' }).Count -ge 1 } 3000) "the game's own unlock is still reported"
@@ -339,12 +417,19 @@ try {
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_IndicateAchievementProgress($stats, 'ACH_TRAVEL_FAR_ACCUM', 3, 10)
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_ClearAchievement($stats, 'ACH_WIN_ONE_GAME')
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_SetStatInt32($stats, 'NumGames', 5)
+  $null = [FlatSteam]::SteamAPI_ISteamUserStats_SetStatInt32($stats, 'NumGames', 5) # unchanged: no event
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_SetStatFloat($stats, 'FeetTraveled', 12.5)
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_UpdateAvgRateStat($stats, 'AverageSpeed', 10, 2.0)
+  foreach ($n in 6..40) { $null = [FlatSteam]::SteamAPI_ISteamUserStats_SetStatInt32($stats, 'NumGames', $n) } # per-frame spam: only 40 goes out
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_ResetAllStats($stats, $true)
   $null = [FlatSteam]::SteamAPI_ISteamFriends_SetRichPresence($friends, 'status', "In menu $([char]0x2014) $expectedName")
   $null = [FlatSteam]::SteamAPI_ISteamFriends_SetRichPresence($friends, 'status', [NullString]::Value) # NULL removes the key
   $null = [FlatSteam]::SteamAPI_ISteamFriends_ClearRichPresence($friends)
+  $null = [FlatSteam]::SteamAPI_ISteamFriends_ClearRichPresence($friends) # repeat: no event
+  $save = [Text.Encoding]::UTF8.GetBytes('lapis save data')
+  Check ([FlatSteam]::SteamAPI_ISteamRemoteStorage_FileWrite($remote, 'slot1.sav', $save, $save.Length)) 'FileWrite'
+  Check ([FlatSteam]::SteamAPI_ISteamRemoteStorage_FileDelete($remote, 'slot1.sav')) 'FileDelete'
+  $null = [FlatSteam]::SteamAPI_ISteamRemoteStorage_FileDelete($remote, 'never-written.sav') # fails: no event
   $rgb = New-Object byte[] (4 * 4 * 3)
   Check ([FlatSteam]::SteamAPI_ISteamScreenshots_WriteScreenshot($shots, $rgb, [uint32]$rgb.Length, 4, 4) -ne 0) 'WriteScreenshot'
   }
@@ -389,11 +474,11 @@ try {
 
     $types = @($events | ForEach-Object { $_.type })
     if ($Scenario -eq 'duplex') {
-      $expected = @('session.start', 'pong', 'achievement.unlocked', 'session.end')
+      $expected = @('session.start', 'pong', 'pong', 'pong', 'achievement.unlocked', 'session.end')
     } else {
       $expected = @('session.start', 'achievement.unlocked', 'achievement.progress', 'achievement.cleared',
-        'stats.set', 'stats.set', 'stats.set', 'stats.reset', 'presence.set', 'presence.cleared', 'presence.cleared',
-        'screenshot.saved', 'session.end')
+        'stat.update', 'stat.update', 'stat.update', 'stat.update', 'stats.reset', 'presence.update', 'presence.clear',
+        'presence.clear', 'cloud.file', 'cloud.file', 'screenshot.saved', 'session.end')
       # a new connection starts with session.start again
       if ($Scenario -eq 'drop') { $expected = @('session.start') + $expected }
     }
@@ -413,11 +498,16 @@ try {
     $progress = $events | Where-Object { $_.type -eq 'achievement.progress' } | Select-Object -First 1
     Check ($progress.data.apiName -eq 'ACH_TRAVEL_FAR_ACCUM' -and $progress.data.current -eq 3 -and $progress.data.max -eq 10) 'achievement.progress current/max'
 
-    $statValues = @($events | Where-Object { $_.type -eq 'stats.set' } | ForEach-Object { "$($_.data.name)=$($_.data.statType):$([double]$_.data.value)" })
-    Check (($statValues -join ',') -eq 'numgames=int:5,feettraveled=float:12.5,averagespeed=avgrate:5') "stats.set values ($($statValues -join ', '))"
+    $statValues = @($events | Where-Object { $_.type -eq 'stat.update' } | ForEach-Object { "$($_.data.name)=$($_.data.statType):$([double]$_.data.value)" })
+    Check (($statValues -join ',') -eq 'numgames=int:5,feettraveled=float:12.5,averagespeed=avgrate:5,numgames=int:40') "stat.update deduplicated and rate-limited ($($statValues -join ', '))"
 
-    $presence = $events | Where-Object { $_.type -eq 'presence.set' } | Select-Object -First 1
-    Check ($presence.data.key -eq 'status' -and $presence.data.value -eq "In menu $([char]0x2014) $expectedName") 'presence.set key/value (UTF-8)'
+    $presence = $events | Where-Object { $_.type -eq 'presence.update' } | Select-Object -First 1
+    Check ($presence.data.key -eq 'status' -and $presence.data.value -eq "In menu $([char]0x2014) $expectedName") 'presence.update key/value (UTF-8)'
+    $clears = @($events | Where-Object { $_.type -eq 'presence.clear' })
+    Check ($clears.Count -eq 2 -and $clears[0].data.key -eq 'status' -and $null -eq $clears[1].data.PSObject.Properties['key']) 'presence.clear: one key, then everything once'
+
+    $cloud = @($events | Where-Object { $_.type -eq 'cloud.file' } | ForEach-Object { "$($_.data.op):$($_.data.path):$($_.data.bytes)" })
+    Check (($cloud -join ',') -eq "write:slot1.sav:$($save.Length),delete:slot1.sav:") "cloud.file write/delete ($($cloud -join ', '))"
 
     $shot = $events | Where-Object { $_.type -eq 'screenshot.saved' } | Select-Object -First 1
     Check ($shot.data.file -like '*.png' -and $shot.data.width -eq 4 -and $shot.data.height -eq 4) 'screenshot.saved file/width/height'
@@ -436,6 +526,7 @@ try {
   }
 }
 finally {
+  [Runtime.InteropServices.Marshal]::FreeHGlobal($callbackMsg)
   if (-not $Keep) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 }
 

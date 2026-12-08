@@ -13,7 +13,11 @@
 //   {"v":2,"type":"state.sync","unlocked":["ACH",...]}    unlock each, no event sent back
 //   {"v":2,"type":"achievement.unlock","apiName":"ACH"}   unlock, no event sent back
 //   {"v":2,"type":"achievement.reset","apiName":"ACH"}    clear ("*" clears every achievement), no event sent back
-// Achievement commands are queued; the emulator applies them on its own thread through apply_inbound().
+//   {"v":2,"type":"overlay.state","active":true}          fire GameOverlayActivated_t
+//   {"v":2,"type":"screenshot.trigger"}                   ISteamScreenshots::TriggerScreenshot()
+//   {"v":2,"type":"controller.primary","index":0,"match":"045e","isolate":true}
+//                                                         change the primary controller (applied by the I/O thread)
+// Other commands are queued; the emulator applies them in order on its own thread through apply_inbound().
 
 #include "lapis_bridge.h"
 
@@ -25,10 +29,12 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -43,6 +49,7 @@
         #define NOMINMAX
     #endif
     #include <windows.h>
+    #include <xinput.h>
 #else
     #include <cerrno>
     #include <fcntl.h>
@@ -71,6 +78,9 @@ constexpr milliseconds flush_timeout{500};  // how long stop() lets the writer d
 constexpr milliseconds stop_wait{750};      // how long stop() waits for the writer to exit
 constexpr milliseconds poll_slice{50};
 constexpr milliseconds read_poll{25};       // how often a connected, idle I/O thread checks for inbound data
+constexpr milliseconds stat_interval{500};  // at most one stat.update per stat name in this window
+constexpr size_t stat_names_max = 4096;     // stats tracked for dedup; others are sent unfiltered
+constexpr size_t presence_keys_max = 256;   // presence keys tracked for dedup; others are sent unfiltered
 
 // ------------------------------------------------------------------------------------------------
 // environment
@@ -146,6 +156,8 @@ enum class Kind {
     presence_removed,
     presence_cleared,
     screenshot_saved,
+    cloud_written,
+    cloud_deleted,
     bridge_dropped,
     pong,
 };
@@ -169,12 +181,14 @@ const char *type_name(Kind kind)
     case Kind::achievement_progress: return "achievement.progress";
     case Kind::stat_int:
     case Kind::stat_float:
-    case Kind::stat_avg_rate:        return "stats.set";
+    case Kind::stat_avg_rate:        return "stat.update";
     case Kind::stats_reset:          return "stats.reset";
-    case Kind::presence_set:         return "presence.set";
+    case Kind::presence_set:         return "presence.update";
     case Kind::presence_removed:
-    case Kind::presence_cleared:     return "presence.cleared";
+    case Kind::presence_cleared:     return "presence.clear";
     case Kind::screenshot_saved:     return "screenshot.saved";
+    case Kind::cloud_written:
+    case Kind::cloud_deleted:        return "cloud.file";
     case Kind::bridge_dropped:       return "bridge.dropped";
     case Kind::pong:                 return "pong";
     }
@@ -222,18 +236,18 @@ void serialize(const Event &e, uint32_t appid, uint32_t pid, std::string &out)
         break;
     case Kind::stat_int:
         data["name"] = e.a;
-        data["statType"] = "int";
         data["value"] = e.i1;
+        data["statType"] = "int";
         break;
     case Kind::stat_float:
         data["name"] = e.a;
-        data["statType"] = "float";
         data["value"] = e.f;
+        data["statType"] = "float";
         break;
     case Kind::stat_avg_rate:
         data["name"] = e.a;
-        data["statType"] = "avgrate";
         data["value"] = e.f;
+        data["statType"] = "avgrate";
         break;
     case Kind::stats_reset:
         data["achievementsToo"] = e.flag;
@@ -246,12 +260,20 @@ void serialize(const Event &e, uint32_t appid, uint32_t pid, std::string &out)
         data["key"] = e.a;
         break;
     case Kind::presence_cleared:
-        data["all"] = true;
         break;
     case Kind::screenshot_saved:
         data["file"] = e.a;
         data["width"] = e.i1;
         data["height"] = e.i2;
+        break;
+    case Kind::cloud_written:
+        data["op"] = "write";
+        data["path"] = e.a;
+        data["bytes"] = e.i1;
+        break;
+    case Kind::cloud_deleted:
+        data["op"] = "delete";
+        data["path"] = e.a;
         break;
     case Kind::bridge_dropped:
         data["count"] = e.i1;
@@ -543,13 +565,14 @@ private:
 #endif
 
 // ------------------------------------------------------------------------------------------------
-// inbound achievement commands
+// inbound commands applied on the emulator's thread
 
-enum class Op { unlock, clear, clear_all };
+enum class Op { unlock, clear, clear_all, overlay_state, screenshot };
 
 struct Command {
     Op op{};
     std::string name{};
+    bool flag{};
 };
 
 // set while the emulator's thread runs apply_inbound(): the hooks it triggers must not echo back to Lapis
@@ -557,6 +580,156 @@ thread_local bool echo_muted = false;
 
 // fast path for apply_inbound(), which the emulator calls on every RunCallbacks
 std::atomic<bool> inbound_ready{false};
+
+// ------------------------------------------------------------------------------------------------
+// primary controller (LAPIS_PRIMARY_CONTROLLER, LAPIS_ISOLATE_CONTROLLER, "controller.primary")
+
+constexpr int gamepad_slots = 4;
+constexpr milliseconds identity_refresh{1000};
+
+struct Controller_Pin {
+    std::mutex mtx{};
+    bool loaded = false;          // environment read
+    int slot = -1;                // pinned slot, or -1
+    std::string match{};          // lower-cased substring of a controller's identity, used when slot < 0
+    bool isolate = false;
+    std::string identity[gamepad_slots]{}; // cached "vvvv:pppp vendor type" per slot ("" when unknown)
+    clock::time_point identity_time{};
+    unsigned identity_mask = 0;   // connected slots when the identities were read
+};
+
+// leaked on purpose, like the registry below: the game may poll controllers during process exit
+Controller_Pin &controller_pin()
+{
+    static Controller_Pin *p = new Controller_Pin();
+    return *p;
+}
+
+std::string to_lower(std::string s)
+{
+    for (auto &c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+// "0".."3" pins a slot; anything else is matched against controller identities
+void set_primary(Controller_Pin &p, const std::string &value)
+{
+    p.slot = -1;
+    p.match.clear();
+    if (value.size() == 1 && value[0] >= '0' && value[0] < '0' + gamepad_slots) p.slot = value[0] - '0';
+    else p.match = to_lower(value);
+}
+
+// with p.mtx held
+void load_pin_env(Controller_Pin &p)
+{
+    if (p.loaded) return;
+    p.loaded = true;
+    std::string value;
+    if (read_env_trimmed("LAPIS_PRIMARY_CONTROLLER", value)) set_primary(p, value);
+    if (read_env_trimmed("LAPIS_ISOLATE_CONTROLLER", value)) p.isolate = value == "1";
+}
+
+#if defined(__WINDOWS__)
+
+// XInputGetCapabilitiesEx (xinput1_4.dll, ordinal 108, undocumented but stable since Windows 8) is the only XInput
+// call that reports a pad's USB vendor and product IDs
+struct XInput_Capabilities_Ex {
+    XINPUT_CAPABILITIES caps;
+    WORD vendor_id;
+    WORD product_id;
+    WORD version;
+    WORD unknown1;
+    DWORD unknown2;
+};
+using xinput_caps_ex_t = DWORD(WINAPI *)(DWORD reserved, DWORD user_index, DWORD flags, XInput_Capabilities_Ex *out);
+
+xinput_caps_ex_t xinput_caps_ex()
+{
+    static xinput_caps_ex_t fn = []() -> xinput_caps_ex_t {
+        HMODULE mod = LoadLibraryW(L"xinput1_4.dll");
+        if (!mod) return nullptr;
+        return (xinput_caps_ex_t)(void *)GetProcAddress(mod, (LPCSTR)(ULONG_PTR)108);
+    }();
+    return fn;
+}
+
+const char *vendor_name(WORD vid)
+{
+    switch (vid) {
+    case 0x045e: return "microsoft xbox";
+    case 0x054c: return "sony playstation";
+    case 0x057e: return "nintendo";
+    case 0x046d: return "logitech";
+    case 0x0e6f: return "pdp";
+    case 0x0f0d: return "hori";
+    case 0x24c6: return "powera";
+    case 0x2dc8: return "8bitdo";
+    case 0x28de: return "valve steam";
+    case 0x1532: return "razer";
+    case 0x0738: return "mad catz";
+    }
+    return "";
+}
+
+const char *subtype_name(BYTE subtype)
+{
+    switch (subtype) {
+    case XINPUT_DEVSUBTYPE_GAMEPAD:     return "gamepad";
+    case XINPUT_DEVSUBTYPE_WHEEL:       return "wheel";
+    case XINPUT_DEVSUBTYPE_ARCADE_STICK: return "arcade stick";
+    case XINPUT_DEVSUBTYPE_FLIGHT_STICK: return "flight stick";
+    case XINPUT_DEVSUBTYPE_DANCE_PAD:   return "dance pad";
+    case XINPUT_DEVSUBTYPE_GUITAR:
+    case XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE:
+    case XINPUT_DEVSUBTYPE_GUITAR_BASS: return "guitar";
+    case XINPUT_DEVSUBTYPE_DRUM_KIT:    return "drum kit";
+    case XINPUT_DEVSUBTYPE_ARCADE_PAD:  return "arcade pad";
+    }
+    return "controller";
+}
+
+std::string slot_identity(int slot)
+{
+    const auto fn = xinput_caps_ex();
+    if (!fn) return std::string();
+    XInput_Capabilities_Ex caps{};
+    if (fn(1, (DWORD)slot, 0, &caps) != ERROR_SUCCESS) return std::string();
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%04x:%04x %s %s", caps.vendor_id, caps.product_id, vendor_name(caps.vendor_id),
+        subtype_name(caps.caps.SubType));
+    return buf;
+}
+
+#else
+
+// the gamepad library keeps its slot to /dev/input mapping private: only slot numbers can be pinned on Linux
+std::string slot_identity(int)
+{
+    return std::string();
+}
+
+#endif
+
+// with p.mtx held: the slot of the primary controller among `connected` slots, or -1
+int primary_slot(Controller_Pin &p, const bool (&connected)[gamepad_slots])
+{
+    if (p.slot >= 0) return connected[p.slot] ? p.slot : -1;
+    if (p.match.empty()) return -1;
+
+    unsigned mask = 0;
+    for (int i = 0; i < gamepad_slots; ++i) mask |= connected[i] ? 1u << i : 0u;
+    const auto now = clock::now();
+    if (mask != p.identity_mask || p.identity_time == clock::time_point{} || now - p.identity_time >= identity_refresh) {
+        for (int i = 0; i < gamepad_slots; ++i) p.identity[i] = connected[i] ? slot_identity(i) : std::string();
+        p.identity_time = now;
+        p.identity_mask = mask;
+    }
+    for (int i = 0; i < gamepad_slots; ++i) {
+        if (connected[i] && p.identity[i].find(p.match) != std::string::npos) return i;
+    }
+    return -1;
+}
 
 // ------------------------------------------------------------------------------------------------
 // session: one I/O thread and its queues
@@ -569,24 +742,149 @@ struct Session {
     std::condition_variable cv{};      // queue has items, or stop requested
     std::condition_variable exit_cv{}; // writer has exited
     std::deque<Event> queue{};
-    std::deque<Command> inbound{};     // achievement commands waiting for apply_inbound()
+    std::deque<Command> inbound{};     // commands waiting for apply_inbound()
     uint64_t dropped_pending{};        // drops not yet reported
     uint64_t dropped_total{};
     bool stopping = false;
     bool exited = false;
     clock::time_point stop_deadline{};
 
+    // stat dedup and rate limit, per stat name
+    struct Stat_State {
+        Event last{};                  // last value sent
+        clock::time_point sent_at{};
+        Event pending{};               // newest value held back by the rate limit
+        bool has_pending = false;
+    };
+    std::map<std::string, Stat_State> stats{};
+    size_t stats_pending = 0;          // entries with has_pending
+
+    // presence dedup
+    std::map<std::string, std::string> presence{};
+    bool presence_clear_sent = false;  // nothing set or removed since the last presence.clear
+
+    // with mtx held
+    void push_locked(Event &&e)
+    {
+        if (queue.size() >= queue_capacity) {
+            queue.pop_front();
+            ++dropped_pending;
+            ++dropped_total;
+        }
+        queue.push_back(std::move(e));
+    }
+
     void push(Event &&e)
     {
         {
             std::lock_guard<std::mutex> lock(mtx);
             if (stopping) return;
-            if (queue.size() >= queue_capacity) {
-                queue.pop_front();
-                ++dropped_pending;
-                ++dropped_total;
+            push_locked(std::move(e));
+        }
+        cv.notify_one();
+    }
+
+    static bool same_stat(const Event &a, const Event &b)
+    {
+        return a.kind == b.kind && a.i1 == b.i1 && (a.f == b.f || (a.f != a.f && b.f != b.f)); // NaN equals NaN here
+    }
+
+    void push_stat(Event &&e)
+    {
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (stopping) return;
+            auto it = stats.find(e.a);
+            if (it == stats.end()) {
+                if (stats.size() >= stat_names_max) {
+                    push_locked(std::move(e));
+                    notify = true;
+                } else {
+                    Stat_State &st = stats[e.a];
+                    st.last = e;
+                    st.sent_at = clock::now();
+                    push_locked(std::move(e));
+                    notify = true;
+                }
+            } else {
+                Stat_State &st = it->second;
+                const auto now = clock::now();
+                if (same_stat(st.last, e)) {
+                    // back to the value Lapis already has: forget anything held back
+                    if (st.has_pending) {
+                        st.has_pending = false;
+                        --stats_pending;
+                    }
+                } else if (!st.has_pending && now - st.sent_at >= stat_interval) {
+                    st.last = e;
+                    st.sent_at = now;
+                    push_locked(std::move(e));
+                    notify = true;
+                } else {
+                    if (!st.has_pending) ++stats_pending;
+                    st.pending = std::move(e);
+                    st.has_pending = true;
+                }
             }
-            queue.push_back(std::move(e));
+        }
+        if (notify) cv.notify_one();
+    }
+
+    // with mtx held: queues held-back stat values whose window has passed (all of them when `force`)
+    void flush_stats_locked(bool force)
+    {
+        if (stats_pending == 0) return;
+        const auto now = clock::now();
+        for (auto &kv : stats) {
+            Stat_State &st = kv.second;
+            if (!st.has_pending || (!force && now - st.sent_at < stat_interval)) continue;
+            st.last = st.pending;
+            st.sent_at = now;
+            st.has_pending = false;
+            --stats_pending;
+            push_locked(std::move(st.pending));
+        }
+    }
+
+    void push_stats_reset(Event &&e)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (stopping) return;
+            flush_stats_locked(true); // keep held-back values ahead of the reset
+            stats.clear();
+            stats_pending = 0;
+            push_locked(std::move(e));
+        }
+        cv.notify_one();
+    }
+
+    void push_presence(Event &&e)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (stopping) return;
+            switch (e.kind) {
+            case Kind::presence_set: {
+                auto it = presence.find(e.a);
+                if (it != presence.end() && it->second == e.b) return;
+                if (it != presence.end()) it->second = e.b;
+                else if (presence.size() < presence_keys_max) presence.emplace(e.a, e.b);
+                presence_clear_sent = false;
+                break;
+            }
+            case Kind::presence_removed:
+                presence.erase(e.a);
+                presence_clear_sent = false;
+                break;
+            default: // presence_cleared
+                if (presence_clear_sent) return;
+                presence.clear();
+                presence_clear_sent = true;
+                break;
+            }
+            push_locked(std::move(e));
         }
         cv.notify_one();
     }
@@ -604,7 +902,8 @@ struct Session {
     }
 };
 
-// Parses one inbound line. Pings are answered into `replies`; achievement commands are queued on the session.
+// Parses one inbound line. Pings are answered into `replies` and controller commands applied at once; other commands
+// are queued on the session.
 void handle_line(Session &s, std::string line, std::string &replies)
 {
     if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -645,6 +944,29 @@ void handle_line(Session &s, std::string line, std::string &replies)
         std::string name = api_name();
         if (name == "*") cmds.push_back(Command{Op::clear_all, std::string()});
         else if (!name.empty()) cmds.push_back(Command{Op::clear, std::move(name)});
+    } else if (type == "overlay.state") {
+        const auto active = j.find("active");
+        if (active == j.end() || !active->is_boolean()) return;
+        cmds.push_back(Command{Op::overlay_state, std::string(), active->get<bool>()});
+    } else if (type == "screenshot.trigger") {
+        cmds.push_back(Command{Op::screenshot, std::string()});
+    } else if (type == "controller.primary") {
+        // only bridge state changes, so the I/O thread applies it; omitted fields keep their current value
+        Controller_Pin &p = controller_pin();
+        std::lock_guard<std::mutex> lock(p.mtx);
+        load_pin_env(p);
+        const auto index = j.find("index");
+        const auto match = j.find("match");
+        if (index != j.end() && index->is_number_integer()) {
+            const int64_t i = index->get<int64_t>();
+            set_primary(p, i >= 0 && i < gamepad_slots ? std::to_string(i) : std::string());
+        } else if (index != j.end() && index->is_null()) {
+            set_primary(p, std::string());
+        }
+        if (match != j.end() && match->is_string()) set_primary(p, trim(match->get<std::string>()));
+        const auto isolate = j.find("isolate");
+        if (isolate != j.end() && isolate->is_boolean()) p.isolate = isolate->get<bool>();
+        return;
     }
     s.push_commands(std::move(cmds));
 }
@@ -727,6 +1049,8 @@ void io_main(std::shared_ptr<Session> s, endpoint_path_t path, std::string hello
 
                 stopping = s->stopping;
                 deadline = s->stop_deadline;
+
+                s->flush_stats_locked(stopping);
 
                 if (pending.empty()) {
                     if (s->dropped_pending) {
@@ -830,6 +1154,28 @@ void enqueue(Event &&e) noexcept
     }
 }
 
+void enqueue_stat(Event &&e) noexcept
+{
+    try {
+        auto s = current();
+        if (!s) return;
+        e.ts_ms = now_unix_ms();
+        s->push_stat(std::move(e));
+    } catch (...) {
+    }
+}
+
+void enqueue_presence(Event &&e) noexcept
+{
+    try {
+        auto s = current();
+        if (!s) return;
+        e.ts_ms = now_unix_ms();
+        s->push_presence(std::move(e));
+    } catch (...) {
+    }
+}
+
 } // namespace
 
 // ------------------------------------------------------------------------------------------------
@@ -883,6 +1229,7 @@ void stop() noexcept
 
         {
             std::lock_guard<std::mutex> lock(s->mtx);
+            s->flush_stats_locked(true);
             Event e{};
             e.kind = Kind::session_end;
             e.ts_ms = now_unix_ms();
@@ -909,7 +1256,9 @@ void stop() noexcept
 
 void apply_inbound(const std::function<void(const std::string &)> &unlock,
     const std::function<void(const std::string &)> &clear,
-    const std::function<std::vector<std::string>()> &all_names) noexcept
+    const std::function<std::vector<std::string>()> &all_names,
+    const std::function<void(bool)> &overlay_state,
+    const std::function<void()> &screenshot) noexcept
 {
     if (!inbound_ready.load(std::memory_order_acquire)) return;
     try {
@@ -943,6 +1292,12 @@ void apply_inbound(const std::function<void(const std::string &)> &unlock,
                     if (clear && all_names) {
                         for (const auto &name : all_names()) clear(name);
                     }
+                    break;
+                case Op::overlay_state:
+                    if (overlay_state) overlay_state(c.flag);
+                    break;
+                case Op::screenshot:
+                    if (screenshot) screenshot();
                     break;
                 }
             } catch (...) {
@@ -996,7 +1351,7 @@ void on_stat_int(const std::string &name, int32_t value) noexcept
         e.kind = Kind::stat_int;
         e.a = name;
         e.i1 = value;
-        enqueue(std::move(e));
+        enqueue_stat(std::move(e));
     } catch (...) {
     }
 }
@@ -1008,7 +1363,7 @@ void on_stat_float(const std::string &name, float value) noexcept
         e.kind = Kind::stat_float;
         e.a = name;
         e.f = value;
-        enqueue(std::move(e));
+        enqueue_stat(std::move(e));
     } catch (...) {
     }
 }
@@ -1020,7 +1375,7 @@ void on_stat_avg_rate(const std::string &name, float average) noexcept
         e.kind = Kind::stat_avg_rate;
         e.a = name;
         e.f = average;
-        enqueue(std::move(e));
+        enqueue_stat(std::move(e));
     } catch (...) {
     }
 }
@@ -1031,7 +1386,10 @@ void on_stats_reset(bool achievements_too) noexcept
         Event e{};
         e.kind = Kind::stats_reset;
         e.flag = achievements_too;
-        enqueue(std::move(e));
+        auto s = current();
+        if (!s) return;
+        e.ts_ms = now_unix_ms();
+        s->push_stats_reset(std::move(e));
     } catch (...) {
     }
 }
@@ -1043,7 +1401,7 @@ void on_presence_set(const char *key, const char *value) noexcept
         e.kind = Kind::presence_set;
         e.a = key ? key : "";
         e.b = value ? value : "";
-        enqueue(std::move(e));
+        enqueue_presence(std::move(e));
     } catch (...) {
     }
 }
@@ -1054,7 +1412,7 @@ void on_presence_removed(const char *key) noexcept
         Event e{};
         e.kind = Kind::presence_removed;
         e.a = key ? key : "";
-        enqueue(std::move(e));
+        enqueue_presence(std::move(e));
     } catch (...) {
     }
 }
@@ -1064,7 +1422,7 @@ void on_presence_cleared() noexcept
     try {
         Event e{};
         e.kind = Kind::presence_cleared;
-        enqueue(std::move(e));
+        enqueue_presence(std::move(e));
     } catch (...) {
     }
 }
@@ -1082,6 +1440,64 @@ bool on_screenshot_saved(const std::string &file_name, int32_t width, int32_t he
     } catch (...) {
     }
     return saved;
+}
+
+bool on_cloud_file_written(const char *file_name, uint64_t bytes, bool written) noexcept
+{
+    if (!written) return written;
+    try {
+        Event e{};
+        e.kind = Kind::cloud_written;
+        e.a = file_name ? file_name : "";
+        e.i1 = (int64_t)bytes;
+        enqueue(std::move(e));
+    } catch (...) {
+    }
+    return written;
+}
+
+bool on_cloud_file_deleted(const char *file_name, bool deleted) noexcept
+{
+    if (!deleted) return deleted;
+    try {
+        Event e{};
+        e.kind = Kind::cloud_deleted;
+        e.a = file_name ? file_name : "";
+        enqueue(std::move(e));
+    } catch (...) {
+    }
+    return deleted;
+}
+
+int arrange_controllers(unsigned long long *handles, int count) noexcept
+{
+    if (!handles || count <= 0) return count;
+    try {
+        Controller_Pin &p = controller_pin();
+        std::lock_guard<std::mutex> lock(p.mtx);
+        load_pin_env(p);
+        if (p.slot < 0 && p.match.empty()) return count;
+
+        bool connected[gamepad_slots]{};
+        for (int i = 0; i < count; ++i) {
+            if (handles[i] >= 1 && handles[i] <= (unsigned long long)gamepad_slots) connected[handles[i] - 1] = true;
+        }
+        const int primary = primary_slot(p, connected);
+        if (primary < 0) return p.isolate ? 0 : count;
+
+        const unsigned long long primary_handle = (unsigned long long)primary + 1;
+        if (p.isolate) {
+            handles[0] = primary_handle;
+            return 1;
+        }
+        // move the primary first, keeping the others in their order
+        int at = 0;
+        while (at < count && handles[at] != primary_handle) ++at;
+        for (; at > 0; --at) handles[at] = handles[at - 1];
+        handles[0] = primary_handle;
+    } catch (...) {
+    }
+    return count;
 }
 
 void override_player_name(std::string &name) noexcept
@@ -1152,6 +1568,19 @@ bool override_disable_overlay(bool disabled) noexcept
     } catch (...) {
     }
     return disabled;
+}
+
+bool override_unlock_all_dlc(bool unlock_all) noexcept
+{
+    try {
+        std::string value;
+        if (read_env_trimmed("LAPIS_UNLOCK_ALL_DLC", value)) {
+            if (value == "0") return false;
+            if (value == "1") return true;
+        }
+    } catch (...) {
+    }
+    return unlock_all;
 }
 
 }

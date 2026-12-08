@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_remote_storage.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 
 
 Downloaded_File::Downloaded_File(DownloadSource src)
@@ -88,7 +89,7 @@ bool Steam_Remote_Storage::FileWrite( const char *pchFile, const void *pvData, i
 
     int data_stored = local_storage->store_data(Local_Storage::remote_storage_folder, pchFile, (char* )pvData, cubData);
     PRINT_DEBUG("%i, %u", data_stored, data_stored == cubData);
-    return data_stored == cubData;
+    return lapis_bridge::on_cloud_file_written(pchFile, cubData, data_stored == cubData); // LAPIS: report cloud write
 }
 
 int32 Steam_Remote_Storage::FileRead( const char *pchFile, void *pvData, int32 cubDataToRead )
@@ -114,6 +115,7 @@ SteamAPICall_t Steam_Remote_Storage::FileWriteAsync( const char *pchFile, const 
     }
 
     bool success = local_storage->store_data(Local_Storage::remote_storage_folder, pchFile, (char* )pvData, cubData) == cubData;
+    lapis_bridge::on_cloud_file_written(pchFile, cubData, success); // LAPIS: report cloud write
     RemoteStorageFileWriteAsyncComplete_t data;
     data.m_eResult = success ? k_EResultOK : k_EResultFail;
 
@@ -194,7 +196,7 @@ bool Steam_Remote_Storage::FileDelete( const char *pchFile )
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (!pchFile || !pchFile[0]) return false;
     
-    return local_storage->file_delete(Local_Storage::remote_storage_folder, pchFile);
+    return lapis_bridge::on_cloud_file_deleted(pchFile, local_storage->file_delete(Local_Storage::remote_storage_folder, pchFile)); // LAPIS: report cloud delete
 }
 
 STEAM_CALL_RESULT( RemoteStorageFileShareResult_t )
@@ -270,6 +272,7 @@ bool Steam_Remote_Storage::FileWriteStreamClose( UGCFileWriteStreamHandle_t writ
         return false;
 
     local_storage->store_data(Local_Storage::remote_storage_folder, request->file_name, request->file_data.data(), static_cast<unsigned int>(request->file_data.size()));
+    lapis_bridge::on_cloud_file_written(request->file_name.c_str(), request->file_data.size(), true); // LAPIS: report cloud write
     stream_writes.erase(request);
     return true;
 }

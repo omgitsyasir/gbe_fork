@@ -17,6 +17,7 @@
 
 #include "dll/steam_user_stats.h"
 #include "lapis_bridge.h" // LAPIS: bridge hooks
+#include "dll/dll.h" // LAPIS: get_steam_client() for screenshot.trigger
 #include <random>
 
 
@@ -452,11 +453,19 @@ void Steam_User_Stats::steam_run_callback()
     send_updated_stats();
     load_achievements_icons();
     send_pending_user_stats_requests();
-    // LAPIS-BEGIN: apply achievement commands from Lapis (no events echoed back)
+    // LAPIS-BEGIN: apply commands from Lapis (achievement commands echo no events back)
     lapis_bridge::apply_inbound(
         [this](const std::string &name) { set_achievement_internal(name.c_str()); },
         [this](const std::string &name) { clear_achievement_internal(name.c_str()); },
-        [this]() { return sorted_achievement_names; });
+        [this]() { return sorted_achievement_names; },
+        [this](bool active) {
+            GameOverlayActivated_t data{};
+            data.m_bActive = active;
+            data.m_bUserInitiated = true;
+            data.m_nAppID = settings->get_local_game_id().AppID();
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        },
+        []() { get_steam_client()->steam_screenshots->TriggerScreenshot(); });
     // LAPIS-END
 }
 

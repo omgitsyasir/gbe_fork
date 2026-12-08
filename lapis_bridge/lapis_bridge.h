@@ -1,5 +1,5 @@
-// Lapis bridge: reports emulator events to a Lapis launcher over local IPC, receives achievement commands from it on
-// the same connection, and applies the LAPIS_* environment overrides Lapis injects into the game process.
+// Lapis bridge: reports emulator events to a Lapis launcher over local IPC, receives commands from it on the same
+// connection, and applies the LAPIS_* environment overrides Lapis injects into the game process.
 //
 // Public surface rules (see CLAUDE.md, "Lapis code isolation rules"):
 // - plain types only (no Steam classes, no OS headers)
@@ -31,12 +31,17 @@ void stop() noexcept;
 
 // ---- inbound commands ----
 
-// Applies the achievement commands received from Lapis since the last call, on the caller's thread: `unlock` and
-// `clear` per achievement, and `clear` for each of `all_names()` on a reset of "*". The on_achievement_unlocked /
-// on_achievement_cleared hooks they trigger on this thread send nothing back to Lapis. Cheap when nothing is queued.
+// Applies the commands received from Lapis since the last call, in order, on the caller's thread:
+// - `unlock` / `clear` per achievement, and `clear` for each of `all_names()` on a reset of "*"; the
+//   on_achievement_unlocked / on_achievement_cleared hooks they trigger on this thread send nothing back to Lapis
+// - `overlay_state(active)` for "overlay.state"
+// - `screenshot()` for "screenshot.trigger"
+// Cheap when nothing is queued.
 void apply_inbound(const std::function<void(const std::string &)> &unlock,
     const std::function<void(const std::string &)> &clear,
-    const std::function<std::vector<std::string>()> &all_names) noexcept;
+    const std::function<std::vector<std::string>()> &all_names,
+    const std::function<void(bool)> &overlay_state,
+    const std::function<void()> &screenshot) noexcept;
 
 // ---- ISteamUserStats ----
 
@@ -47,12 +52,30 @@ void on_stat_int(const std::string &name, int32_t value) noexcept;
 void on_stat_float(const std::string &name, float value) noexcept;
 void on_stat_avg_rate(const std::string &name, float average) noexcept;
 void on_stats_reset(bool achievements_too) noexcept;
+// Stat updates are deduplicated and rate-limited per stat name: an unchanged value sends nothing, and within
+// the rate window only the latest value is kept and sent when the window ends.
 
 // ---- ISteamFriends rich presence ----
 
+// Deduplicated: a key set to its current value, or a clear right after a clear, sends nothing.
 void on_presence_set(const char *key, const char *value) noexcept;
 void on_presence_removed(const char *key) noexcept;
 void on_presence_cleared() noexcept;
+
+// ---- ISteamRemoteStorage ----
+
+// Report a file written to / deleted from the remote storage folder when `written` / `deleted` is true, and return
+// it unchanged, so they can wrap the result of the operation.
+bool on_cloud_file_written(const char *file_name, uint64_t bytes, bool written) noexcept;
+bool on_cloud_file_deleted(const char *file_name, bool deleted) noexcept;
+
+// ---- ISteamController / ISteamInput ----
+
+// Applies LAPIS_PRIMARY_CONTROLLER / LAPIS_ISOLATE_CONTROLLER (or the latest "controller.primary" command) to the
+// `count` handles in `handles` (each one a gamepad slot + 1, as GetConnectedControllers writes them): the primary
+// controller is moved first; with isolation only it is kept, and none while it is not connected. Returns the new
+// count. Without a primary controller configured, returns `count` and leaves `handles` alone.
+int arrange_controllers(unsigned long long *handles, int count) noexcept;
 
 // ---- screenshots ----
 
@@ -77,6 +100,9 @@ void override_save_root(std::string &save_path) noexcept;
 
 // LAPIS_SUPPRESS_EMULATOR_OVERLAY=1: returns true (overlay disabled), else `disabled`.
 bool override_disable_overlay(bool disabled) noexcept;
+
+// LAPIS_UNLOCK_ALL_DLC: "0" returns false, "1" returns true, anything else returns `unlock_all`.
+bool override_unlock_all_dlc(bool unlock_all) noexcept;
 
 }
 

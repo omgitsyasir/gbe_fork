@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_controller.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 
 #define JOY_ID_START 10
 #define STICK_DPAD 3
@@ -393,7 +394,7 @@ int Steam_Controller::GetConnectedControllers( ControllerHandle_t *handlesOut )
     if (GamepadIsConnected(GAMEPAD_3)) {*handlesOut = GAMEPAD_3 + 1; ++handlesOut; ++count;};
 
     PRINT_DEBUG("returned %i connected controllers", count);
-    return count;
+    return lapis_bridge::arrange_controllers(handlesOut - count, count); // LAPIS: primary controller pin/isolation
 }
 
 

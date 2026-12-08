@@ -5,8 +5,9 @@ bridge**: the emulator reports game events to an external Lapis process over loc
 
 - `origin` = `omgitsyasir/gbe_fork`, `upstream` = `Detanup01/gbe_fork`
 - Default branch: `dev`
-- `lapis_bridge/` (IPC v2) reports achievements, stats, rich presence and screenshots, applies achievement commands
-  sent back by Lapis on the same connection, and applies the `LAPIS_*` environment overrides. End-to-end test:
+- `lapis_bridge/` (IPC v2) reports achievements, stats, rich presence, cloud files and screenshots, applies commands
+  sent back by Lapis on the same connection (achievements, overlay state, screenshot trigger, primary controller), and
+  applies the `LAPIS_*` environment overrides. Public reference: the Lapis section of `README.md`. End-to-end test:
   `tests/lapis_bridge/pipe_harness.ps1` (usage and scenarios in its header; run every scenario on x64 and x86).
 
 ## Repository layout
@@ -271,8 +272,9 @@ The connection is full duplex: the client opens the pipe for read and write, so 
 commands.
 
 **Message shape** (v2, implemented in `lapis_bridge.cpp`). Envelope on every outbound line:
-`{"v":2,"type":"...","ts":<unix ms>,"appId":<uint>,"pid":<uint>,"data":{...}}`. v2 changed only the version number
-and added `pong` and the inbound commands; outbound payloads are as in v1.
+`{"v":2,"type":"...","ts":<unix ms>,"appId":<uint>,"pid":<uint>,"data":{...}}`. Since 2026-12-08 stats go out as
+`stat.update` (was `stats.set`) and presence as `presence.update` / `presence.clear` (were `presence.set` /
+`presence.cleared`); Lapis consumed neither, so the version stayed 2.
 
 Lapis's launcher (`BridgePayloadMapper`) reads each line through the profile's `fieldMappings`, defaulting to
 `$.apiName` and `$.unlockedAt` (unix s or ms, or ISO 8601), and treats **every line with a top-level `apiName` as an
@@ -290,16 +292,17 @@ Lapis consumes unlocks only for now; it ignores the other types until it maps th
 | `achievement.unlocked` | `apiName`, `unlocked: true`, `unlockedAt` |
 | `achievement.cleared` | `apiName`, `unlocked: false` |
 | `achievement.progress` | `apiName`, `unlocked: false`, `current`, `max` |
-| `stats.set` | `name` (lower-cased), `statType` (`int`, `float`, `avgrate`), `value` |
+| `stat.update` | `name` (lower-cased), `value`, `statType` (`int`, `float`, `avgrate`). Deduplicated and rate-limited per name (500 ms; the latest held-back value goes out when the window ends, before `stats.reset` and `session.end`) |
 | `stats.reset` | `achievementsToo` (the achievements it clears send no `achievement.cleared`) |
-| `presence.set` | `key`, `value` |
-| `presence.cleared` | `key` (one key removed), or `all: true` (`ClearRichPresence`) |
+| `presence.update` | `key`, `value`. A key set to its current value sends nothing |
+| `presence.clear` | `key` (one key removed), or empty (`ClearRichPresence`; a repeat sends nothing) |
+| `cloud.file` | `op` (`write` with `bytes`, or `delete`), `path` (name the game passed). Successful `FileWrite`, `FileWriteAsync`, `FileWriteStreamClose`, `FileDelete` |
 | `screenshot.saved` | `file` (name only), `width`, `height` |
 | `bridge.dropped` | `count` (sent before the next batch after drops) |
 | `pong` | empty; answers `ping` |
 
 Send 64-bit IDs (SteamID64) as strings. Send file names and sizes, never file contents. Not sent yet:
-`stats.stored`, `remote_storage.written`.
+`stats.stored`.
 
 **Inbound commands** (Lapis to emulator, same framing). Lines without `"v":2`, unparsable lines, unknown types and
 lines over 1 MiB are ignored.
@@ -310,11 +313,16 @@ lines over 1 MiB are ignored.
 | `{"v":2,"type":"state.sync","unlocked":["ACH",...]}` | Unlocks each listed achievement (non-strings skipped) |
 | `{"v":2,"type":"achievement.unlock","apiName":"ACH"}` | Unlocks one achievement |
 | `{"v":2,"type":"achievement.reset","apiName":"ACH"}` | Clears one achievement; `"*"` clears every defined one |
+| `{"v":2,"type":"overlay.state","active":true}` | Fires `GameOverlayActivated_t` (`m_bActive`, `m_bUserInitiated` true, `m_nAppID`) |
+| `{"v":2,"type":"screenshot.trigger"}` | `Steam_Screenshots::TriggerScreenshot()`: `ScreenshotRequested_t` if hooked, else the overlay capture |
+| `{"v":2,"type":"controller.primary","index":0,"match":"...","isolate":true}` | Updates the primary-controller settings; omitted fields keep their value. `index` 0..3, `null`/-1 clears; `match` wins over `index`. Applied by the I/O thread (bridge state only) |
 
-- Achievement commands are queued (16384 max, oldest dropped) and applied on the next `SteamAPI_RunCallbacks`
-  through `set_achievement_internal` / `clear_achievement_internal`, so `achievements.json` is saved, unknown names
-  are ignored, `achievements_bypass=1` makes unlocks no-ops, and the emulator overlay may show a toast. A
-  thread-local flag mutes `achievement.unlocked` / `achievement.cleared` while they run: nothing echoes back.
+- Commands other than `ping` and `controller.primary` are queued (16384 max, oldest dropped) and applied in order on
+  the next `SteamAPI_RunCallbacks` (lambdas in `Steam_User_Stats::steam_run_callback`).
+- Achievement commands go through `set_achievement_internal` / `clear_achievement_internal`, so `achievements.json`
+  is saved, unknown names are ignored, `achievements_bypass=1` makes unlocks no-ops, and the emulator overlay may
+  show a toast. A thread-local flag mutes `achievement.unlocked` / `achievement.cleared` while they run: nothing
+  echoes back.
 - A game that never calls `SteamAPI_RunCallbacks` never applies commands. Unapplied commands are dropped at `stop()`.
 
 **Environment overrides** (independent of `LAPIS_BRIDGE_ENDPOINT`; applied in `create_localstorage_settings`, so
@@ -328,6 +336,9 @@ they win over every ini; blank values are ignored):
 | `LAPIS_SAVE_DIR` | Replaces the whole save root: `remote/`, achievements, stats and screenshots go under `<dir>/<appid>/` |
 | `LAPIS_REMOTE_STORAGE_DIR` | Older name for `LAPIS_SAVE_DIR`, used only when that is unset |
 | `LAPIS_SUPPRESS_EMULATOR_OVERLAY` | `1` sets `disable_overlay`: no renderer hooks, no emulator toasts (experimental builds) |
+| `LAPIS_UNLOCK_ALL_DLC` | `0` / `1` replaces `configs.app.ini` `[app::dlcs] unlock_all` (in `parse_dlc`) |
+| `LAPIS_PRIMARY_CONTROLLER` | Slot `0`..`3`, or a lower-cased substring of `vvvv:pppp vendor type` (Windows: `XInputGetCapabilitiesEx`, ordinal 108 of `xinput1_4.dll`; Linux: slots only, the gamepad lib hides its device mapping). Read lazily by `arrange_controllers` |
+| `LAPIS_ISOLATE_CONTROLLER` | `1`: `GetConnectedControllers` returns only the primary (0 while it is absent) |
 
 Lapis does not set these by default; add them to the Bridge Profile's environment variables.
 

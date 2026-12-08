@@ -916,7 +916,7 @@ static void parse_dlc(class Settings *settings_client, class Settings *settings_
 {
     constexpr static const char unlock_all_key[] = "unlock_all";
 
-    bool unlock_all = ini.GetBoolValue("app::dlcs", unlock_all_key, true);
+    bool unlock_all = lapis_bridge::override_unlock_all_dlc(ini.GetBoolValue("app::dlcs", unlock_all_key, true)); // LAPIS: LAPIS_UNLOCK_ALL_DLC
     if (unlock_all) {
         PRINT_DEBUG("unlocking all DLCs");
         settings_client->unlockAllDLC(true);
