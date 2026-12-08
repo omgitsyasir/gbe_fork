@@ -1,10 +1,19 @@
 // Lapis bridge implementation. See lapis_bridge.h and CLAUDE.md ("Lapis IPC contract").
 //
-// Wire format: UTF-8 JSON, one object per line, '\n' terminated. Every line has the envelope
-//   {"v":1,"type":"...","ts":<unix ms>,"appId":<uint>,"pid":<uint>,"data":{...}}
+// Wire format, both directions: UTF-8 JSON, one object per line, '\n' terminated.
+//
+// Outbound (emulator -> Lapis), envelope on every line:
+//   {"v":2,"type":"...","ts":<unix ms>,"appId":<uint>,"pid":<uint>,"data":{...}}
 // "achievement.unlocked" lines also carry top-level "apiName" and "unlockedAt" (unix seconds): Lapis's default
 // field mappings ($.apiName, $.unlockedAt) read every line that has a top-level "apiName" as an unlock, so no
 // other event type may have one.
+//
+// Inbound (Lapis -> emulator), "v" must be 2:
+//   {"v":2,"type":"ping"}                                 answered by the I/O thread with "pong"
+//   {"v":2,"type":"state.sync","unlocked":["ACH",...]}    unlock each, no event sent back
+//   {"v":2,"type":"achievement.unlock","apiName":"ACH"}   unlock, no event sent back
+//   {"v":2,"type":"achievement.reset","apiName":"ACH"}    clear ("*" clears every achievement), no event sent back
+// Achievement commands are queued; the emulator applies them on its own thread through apply_inbound().
 
 #include "lapis_bridge.h"
 
@@ -19,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -49,8 +59,10 @@ namespace {
 using clock = std::chrono::steady_clock;
 using std::chrono::milliseconds;
 
-constexpr int protocol_version = 1;
+constexpr int protocol_version = 2;
 constexpr size_t queue_capacity = 1024;     // events; the oldest is dropped when full
+constexpr size_t inbound_capacity = 16384;  // queued achievement commands; the oldest is dropped when full
+constexpr size_t inbound_line_max = 1 << 20; // longer inbound lines are discarded
 constexpr size_t batch_max = 256;           // events serialized into one write
 constexpr milliseconds backoff_min{100};
 constexpr milliseconds backoff_max{5000};
@@ -58,6 +70,7 @@ constexpr milliseconds write_timeout{2000};
 constexpr milliseconds flush_timeout{500};  // how long stop() lets the writer drain
 constexpr milliseconds stop_wait{750};      // how long stop() waits for the writer to exit
 constexpr milliseconds poll_slice{50};
+constexpr milliseconds read_poll{25};       // how often a connected, idle I/O thread checks for inbound data
 
 // ------------------------------------------------------------------------------------------------
 // environment
@@ -134,6 +147,7 @@ enum class Kind {
     presence_cleared,
     screenshot_saved,
     bridge_dropped,
+    pong,
 };
 
 struct Event {
@@ -162,6 +176,7 @@ const char *type_name(Kind kind)
     case Kind::presence_cleared:     return "presence.cleared";
     case Kind::screenshot_saved:     return "screenshot.saved";
     case Kind::bridge_dropped:       return "bridge.dropped";
+    case Kind::pong:                 return "pong";
     }
     return "unknown";
 }
@@ -241,6 +256,8 @@ void serialize(const Event &e, uint32_t appid, uint32_t pid, std::string &out)
     case Kind::bridge_dropped:
         data["count"] = e.i1;
         break;
+    case Kind::pong:
+        break;
     }
     j["data"] = std::move(data);
 
@@ -284,11 +301,13 @@ public:
     explicit Connection(std::wstring path) : path_(std::move(path))
     {
         event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        read_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
     ~Connection()
     {
         close();
         if (event_) CloseHandle(event_);
+        if (read_event_) CloseHandle(read_event_);
     }
     Connection(const Connection &) = delete;
     Connection &operator=(const Connection &) = delete;
@@ -298,9 +317,16 @@ public:
     bool connect()
     {
         close();
-        if (!event_) return false;
+        if (!event_ || !read_event_) return false;
         // never WaitNamedPipe: a busy or absent server is retried by the caller's backoff
-        HANDLE h = CreateFileW(path_.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        readable_ = true;
+        HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED, nullptr);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED) {
+            // an inbound-only server (PipeDirection.In) refuses read access: fall back to write-only
+            readable_ = false;
+            h = CreateFileW(path_.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        }
         if (h == INVALID_HANDLE_VALUE) return false;
         pipe_ = h;
         return true;
@@ -310,9 +336,45 @@ public:
     {
         if (pipe_ != INVALID_HANDLE_VALUE) {
             CancelIoEx(pipe_, nullptr);
+            if (read_pending_) {
+                DWORD ignored = 0;
+                GetOverlappedResult(pipe_, &read_ov_, &ignored, TRUE); // the buffer must outlive the read
+                read_pending_ = false;
+            }
             CloseHandle(pipe_);
             pipe_ = INVALID_HANDLE_VALUE;
         }
+    }
+
+    // appends whatever has arrived to `out` without waiting; false when the pipe is gone
+    bool read_available(std::string &out)
+    {
+        if (!readable_) return true;
+        for (int round = 0; round < 64; ++round) {
+            if (!read_pending_) {
+                std::memset(&read_ov_, 0, sizeof(read_ov_));
+                read_ov_.hEvent = read_event_;
+                ResetEvent(read_event_);
+                if (!ReadFile(pipe_, read_buf_, sizeof(read_buf_), nullptr, &read_ov_)) {
+                    const DWORD err = GetLastError();
+                    if (err != ERROR_IO_PENDING && err != ERROR_MORE_DATA) return false;
+                }
+                read_pending_ = true;
+            }
+
+            DWORD got = 0;
+            if (!GetOverlappedResult(pipe_, &read_ov_, &got, FALSE)) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_IO_INCOMPLETE) return true; // nothing yet; the read stays pending
+                if (err != ERROR_MORE_DATA) {
+                    read_pending_ = false;
+                    return false;
+                }
+            }
+            read_pending_ = false;
+            out.append(read_buf_, got);
+        }
+        return true;
     }
 
     // writes everything or fails; gives up at `deadline` or when `abort` turns true past the deadline
@@ -349,7 +411,12 @@ public:
 private:
     std::wstring path_;
     HANDLE pipe_ = INVALID_HANDLE_VALUE;
-    HANDLE event_ = nullptr;
+    HANDLE event_ = nullptr;      // writes
+    HANDLE read_event_ = nullptr; // reads
+    OVERLAPPED read_ov_{};
+    bool read_pending_ = false;
+    bool readable_ = true;
+    char read_buf_[4096]{};
 };
 
 #else // POSIX
@@ -433,7 +500,7 @@ public:
         flags |= MSG_NOSIGNAL;
 #endif
         while (len > 0) {
-            ssize_t n = send(fd_, data, len, flags);
+            const ssize_t n = send(fd_, data, len, flags);
             if (n > 0) {
                 data += n;
                 len -= (size_t)n;
@@ -451,6 +518,23 @@ public:
         return true;
     }
 
+    // appends whatever has arrived to `out` without waiting; false when the peer closed or the socket failed
+    bool read_available(std::string &out)
+    {
+        char buf[4096];
+        for (int round = 0; round < 64; ++round) {
+            const ssize_t n = recv(fd_, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0) {
+                out.append(buf, (size_t)n);
+                continue;
+            }
+            if (n == 0) return false;
+            if (errno == EINTR) continue;
+            return errno == EAGAIN || errno == EWOULDBLOCK;
+        }
+        return true;
+    }
+
 private:
     std::string path_;
     int fd_ = -1;
@@ -459,7 +543,23 @@ private:
 #endif
 
 // ------------------------------------------------------------------------------------------------
-// session: one writer thread and its queue
+// inbound achievement commands
+
+enum class Op { unlock, clear, clear_all };
+
+struct Command {
+    Op op{};
+    std::string name{};
+};
+
+// set while the emulator's thread runs apply_inbound(): the hooks it triggers must not echo back to Lapis
+thread_local bool echo_muted = false;
+
+// fast path for apply_inbound(), which the emulator calls on every RunCallbacks
+std::atomic<bool> inbound_ready{false};
+
+// ------------------------------------------------------------------------------------------------
+// session: one I/O thread and its queues
 
 struct Session {
     uint32_t appid{};
@@ -469,6 +569,7 @@ struct Session {
     std::condition_variable cv{};      // queue has items, or stop requested
     std::condition_variable exit_cv{}; // writer has exited
     std::deque<Event> queue{};
+    std::deque<Command> inbound{};     // achievement commands waiting for apply_inbound()
     uint64_t dropped_pending{};        // drops not yet reported
     uint64_t dropped_total{};
     bool stopping = false;
@@ -489,7 +590,95 @@ struct Session {
         }
         cv.notify_one();
     }
+
+    void push_commands(std::vector<Command> &&cmds)
+    {
+        if (cmds.empty()) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (stopping) return;
+        for (auto &c : cmds) {
+            if (inbound.size() >= inbound_capacity) inbound.pop_front();
+            inbound.push_back(std::move(c));
+        }
+        inbound_ready.store(true, std::memory_order_release);
+    }
 };
+
+// Parses one inbound line. Pings are answered into `replies`; achievement commands are queued on the session.
+void handle_line(Session &s, std::string line, std::string &replies)
+{
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) return;
+
+    const nlohmann::json j = nlohmann::json::parse(line, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return;
+
+    const auto v = j.find("v");
+    if (v == j.end() || !v->is_number_integer() || v->get<int64_t>() != protocol_version) return;
+    const auto t = j.find("type");
+    if (t == j.end() || !t->is_string()) return;
+    const std::string &type = t->get_ref<const std::string &>();
+
+    const auto api_name = [&j]() -> std::string {
+        const auto it = j.find("apiName");
+        return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+    };
+
+    std::vector<Command> cmds{};
+    if (type == "ping") {
+        Event e{};
+        e.kind = Kind::pong;
+        e.ts_ms = now_unix_ms();
+        serialize(e, s.appid, s.pid, replies);
+    } else if (type == "state.sync") {
+        const auto list = j.find("unlocked");
+        if (list == j.end() || !list->is_array()) return;
+        for (const auto &item : *list) {
+            if (item.is_string() && !item.get_ref<const std::string &>().empty()) {
+                cmds.push_back(Command{Op::unlock, item.get<std::string>()});
+            }
+        }
+    } else if (type == "achievement.unlock") {
+        std::string name = api_name();
+        if (!name.empty()) cmds.push_back(Command{Op::unlock, std::move(name)});
+    } else if (type == "achievement.reset") {
+        std::string name = api_name();
+        if (name == "*") cmds.push_back(Command{Op::clear_all, std::string()});
+        else if (!name.empty()) cmds.push_back(Command{Op::clear, std::move(name)});
+    }
+    s.push_commands(std::move(cmds));
+}
+
+// Splits received bytes into lines. `inbuf` holds an incomplete line between calls; `discarding` skips the rest of
+// a line that grew past inbound_line_max.
+void take_lines(Session &s, std::string &inbuf, bool &discarding, const std::string &chunk, std::string &replies)
+{
+    size_t start = 0;
+    for (;;) {
+        const size_t nl = chunk.find('\n', start);
+        if (nl == std::string::npos) {
+            if (!discarding) {
+                inbuf.append(chunk, start, std::string::npos);
+                if (inbuf.size() > inbound_line_max) {
+                    inbuf.clear();
+                    discarding = true;
+                }
+            }
+            return;
+        }
+        if (discarding) {
+            discarding = false;
+        } else {
+            inbuf.append(chunk, start, nl - start);
+            try {
+                handle_line(s, std::move(inbuf), replies);
+            } catch (...) {
+            }
+        }
+        inbuf.clear();
+        start = nl + 1;
+    }
+}
 
 #if defined(__WINDOWS__)
 using endpoint_path_t = std::wstring;
@@ -497,13 +686,26 @@ using endpoint_path_t = std::wstring;
 using endpoint_path_t = std::string;
 #endif
 
-void writer_main(std::shared_ptr<Session> s, endpoint_path_t path)
+// The I/O thread: owns the connection, writes queued events, reads and parses inbound lines.
+// `hello` is the serialized "session.start"; it goes first, and again at the start of every later connection.
+void io_main(std::shared_ptr<Session> s, endpoint_path_t path, std::string hello)
 {
     try {
         Connection conn(std::move(path));
-        std::string pending{};
+        std::string pending = hello;  // serialized lines waiting to be written
+        std::string inbuf{};          // inbound bytes of an incomplete line
+        bool discarding = false;      // skipping an over-long inbound line
+        bool greeted = false;         // a write has succeeded on some connection
         milliseconds backoff = backoff_min;
         clock::time_point next_attempt = clock::now();
+
+        const auto drop_connection = [&] {
+            conn.close();
+            inbuf.clear();
+            discarding = false;
+            next_attempt = clock::now() + backoff;
+            backoff = std::min(backoff * 2, backoff_max);
+        };
 
         for (;;) {
             bool stopping = false;
@@ -512,11 +714,15 @@ void writer_main(std::shared_ptr<Session> s, endpoint_path_t path)
             {
                 std::unique_lock<std::mutex> lock(s->mtx);
 
-                // wait for work: new events when idle, or the next connect attempt when holding a batch
-                if (pending.empty()) {
-                    s->cv.wait(lock, [&] { return s->stopping || !s->queue.empty(); });
-                } else if (!conn.connected() && !s->stopping) {
-                    s->cv.wait_until(lock, next_attempt, [&] { return s->stopping; });
+                // connected: wake for new events or to poll for inbound data; disconnected: for the next attempt
+                if (!s->stopping) {
+                    if (conn.connected()) {
+                        if (pending.empty()) {
+                            s->cv.wait_for(lock, read_poll, [&] { return s->stopping || !s->queue.empty(); });
+                        }
+                    } else {
+                        s->cv.wait_until(lock, next_attempt, [&] { return s->stopping; });
+                    }
                 }
 
                 stopping = s->stopping;
@@ -540,10 +746,8 @@ void writer_main(std::shared_ptr<Session> s, endpoint_path_t path)
                 if (stopping && (pending.empty() || clock::now() >= deadline)) break;
             }
 
-            if (pending.empty()) continue;
-
-            const auto now = clock::now();
             if (!conn.connected()) {
+                const auto now = clock::now();
                 // while stopping, one more attempt is allowed regardless of the backoff
                 if (now < next_attempt && !stopping) continue;
                 if (!conn.connect()) {
@@ -552,19 +756,32 @@ void writer_main(std::shared_ptr<Session> s, endpoint_path_t path)
                     if (stopping) break; // nobody listening; don't hold up shutdown
                     continue;
                 }
+                // a new connection may be a restarted Lapis: introduce the session again
+                if (greeted) pending.insert(0, hello);
             }
 
-            auto write_deadline = now + write_timeout;
+            if (!stopping) {
+                std::string chunk{};
+                const bool alive = conn.read_available(chunk);
+                if (!chunk.empty()) take_lines(*s, inbuf, discarding, chunk, pending);
+                if (!alive) {
+                    drop_connection(); // pending (pongs included) is resent after reconnecting
+                    continue;
+                }
+            }
+
+            if (pending.empty()) continue;
+
+            auto write_deadline = clock::now() + write_timeout;
             if (stopping && deadline < write_deadline) write_deadline = deadline;
 
             if (conn.write(pending.data(), pending.size(), write_deadline)) {
                 pending.clear();
                 backoff = backoff_min;
+                greeted = true;
             } else {
                 // keep the batch and resend it after reconnecting
-                conn.close();
-                next_attempt = clock::now() + backoff;
-                backoff = std::min(backoff * 2, backoff_max);
+                drop_connection();
                 if (stopping) break;
             }
         }
@@ -641,9 +858,10 @@ void start(uint32_t appid, uint64_t steam_id, const char *player_name, const cha
         e.a = std::to_string(steam_id);
         e.b = player_name ? player_name : "";
         e.c = language ? language : "";
-        s->queue.push_back(std::move(e));
+        std::string hello{};
+        serialize(e, s->appid, s->pid, hello);
 
-        reg.thread = std::thread(writer_main, s, std::move(path));
+        reg.thread = std::thread(io_main, s, std::move(path), std::move(hello));
         reg.session = std::move(s);
     } catch (...) {
     }
@@ -672,6 +890,7 @@ void stop() noexcept
             s->queue.push_back(std::move(e));
             s->stopping = true;
             s->stop_deadline = clock::now() + flush_timeout;
+            s->inbound.clear(); // commands not applied yet die with the session
         }
         s->cv.notify_all();
 
@@ -682,7 +901,52 @@ void stop() noexcept
         }
         if (t.joinable()) {
             if (exited) t.join();
-            else t.detach(); // the writer owns its own reference to the session
+            else t.detach(); // the I/O thread owns its own reference to the session
+        }
+    } catch (...) {
+    }
+}
+
+void apply_inbound(const std::function<void(const std::string &)> &unlock,
+    const std::function<void(const std::string &)> &clear,
+    const std::function<std::vector<std::string>()> &all_names) noexcept
+{
+    if (!inbound_ready.load(std::memory_order_acquire)) return;
+    try {
+        std::deque<Command> cmds{};
+        {
+            auto s = current();
+            if (s) {
+                std::lock_guard<std::mutex> lock(s->mtx);
+                cmds.swap(s->inbound);
+                inbound_ready.store(false, std::memory_order_release);
+            } else {
+                inbound_ready.store(false, std::memory_order_release);
+            }
+        }
+
+        struct Mute {
+            Mute() { echo_muted = true; }
+            ~Mute() { echo_muted = false; }
+        } mute{};
+
+        for (const auto &c : cmds) {
+            try {
+                switch (c.op) {
+                case Op::unlock:
+                    if (unlock) unlock(c.name);
+                    break;
+                case Op::clear:
+                    if (clear) clear(c.name);
+                    break;
+                case Op::clear_all:
+                    if (clear && all_names) {
+                        for (const auto &name : all_names()) clear(name);
+                    }
+                    break;
+                }
+            } catch (...) {
+            }
         }
     } catch (...) {
     }
@@ -690,6 +954,7 @@ void stop() noexcept
 
 void on_achievement_unlocked(const std::string &api_name) noexcept
 {
+    if (echo_muted) return; // applied from a Lapis command: Lapis already knows
     try {
         Event e{};
         e.kind = Kind::achievement_unlocked;
@@ -701,6 +966,7 @@ void on_achievement_unlocked(const std::string &api_name) noexcept
 
 void on_achievement_cleared(const std::string &api_name) noexcept
 {
+    if (echo_muted) return; // applied from a Lapis command: Lapis already knows
     try {
         Event e{};
         e.kind = Kind::achievement_cleared;
@@ -865,7 +1131,7 @@ void override_save_root(std::string &save_path) noexcept
 {
     try {
         std::string value;
-        if (!read_env_trimmed("LAPIS_REMOTE_STORAGE_DIR", value)) return;
+        if (!read_env_trimmed("LAPIS_SAVE_DIR", value) && !read_env_trimmed("LAPIS_REMOTE_STORAGE_DIR", value)) return;
         while (!value.empty() && (value.back() == '/' || value.back() == '\\')) value.pop_back();
         if (value.empty()) return; // refuse the filesystem root
 #if defined(__WINDOWS__)
@@ -876,6 +1142,16 @@ void override_save_root(std::string &save_path) noexcept
         save_path = std::move(value);
     } catch (...) {
     }
+}
+
+bool override_disable_overlay(bool disabled) noexcept
+{
+    try {
+        std::string value;
+        if (read_env_trimmed("LAPIS_SUPPRESS_EMULATOR_OVERLAY", value) && value == "1") return true;
+    } catch (...) {
+    }
+    return disabled;
 }
 
 }

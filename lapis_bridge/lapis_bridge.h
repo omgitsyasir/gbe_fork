@@ -1,29 +1,42 @@
-// Lapis bridge: reports emulator events to a Lapis launcher over local IPC, and applies the LAPIS_* environment
-// overrides Lapis injects into the game process.
+// Lapis bridge: reports emulator events to a Lapis launcher over local IPC, receives achievement commands from it on
+// the same connection, and applies the LAPIS_* environment overrides Lapis injects into the game process.
 //
 // Public surface rules (see CLAUDE.md, "Lapis code isolation rules"):
 // - plain types only (no Steam classes, no OS headers)
 // - every function is noexcept and never blocks the caller on IO
-// - the bridge never takes global_mutex and never calls back into the emulator
+// - the bridge never takes global_mutex, and its own thread never calls into the emulator: inbound commands are
+//   only applied when the emulator calls apply_inbound() on its own thread
 //
-// Without LAPIS_BRIDGE_ENDPOINT, start() does nothing and every on_*() returns at once: no thread, no handles.
+// Without LAPIS_BRIDGE_ENDPOINT, start() does nothing and every on_*() and apply_inbound() returns at once: no
+// thread, no handles.
 
 #ifndef LAPIS_BRIDGE_H
 #define LAPIS_BRIDGE_H
 
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace lapis_bridge {
 
 // ---- lifetime ----
 
-// Reads LAPIS_BRIDGE_ENDPOINT and, when set, starts the background writer and queues "session.start".
+// Reads LAPIS_BRIDGE_ENDPOINT and, when set, starts the background I/O thread and queues "session.start".
 // Safe to call again after stop().
 void start(uint32_t appid, uint64_t steam_id, const char *player_name, const char *language) noexcept;
 
-// Queues "session.end", flushes for a short bounded time and stops the writer.
+// Queues "session.end", flushes for a short bounded time and stops the I/O thread. Unapplied commands are dropped.
 void stop() noexcept;
+
+// ---- inbound commands ----
+
+// Applies the achievement commands received from Lapis since the last call, on the caller's thread: `unlock` and
+// `clear` per achievement, and `clear` for each of `all_names()` on a reset of "*". The on_achievement_unlocked /
+// on_achievement_cleared hooks they trigger on this thread send nothing back to Lapis. Cheap when nothing is queued.
+void apply_inbound(const std::function<void(const std::string &)> &unlock,
+    const std::function<void(const std::string &)> &clear,
+    const std::function<std::vector<std::string>()> &all_names) noexcept;
 
 // ---- ISteamUserStats ----
 
@@ -58,9 +71,12 @@ uint64_t override_steam_id(uint64_t steam_id) noexcept;
 // LAPIS_LANGUAGE: replaces `language` (lower-cased) when set and not blank.
 void override_language(std::string &language) noexcept;
 
-// LAPIS_REMOTE_STORAGE_DIR: replaces the save root (the folder holding <appid>/remote/, achievements and stats)
-// when set and not blank. A path separator is appended.
+// LAPIS_SAVE_DIR (else the older LAPIS_REMOTE_STORAGE_DIR): replaces the save root (the folder holding
+// <appid>/remote/, achievements, stats and screenshots) when set and not blank. A path separator is appended.
 void override_save_root(std::string &save_path) noexcept;
+
+// LAPIS_SUPPRESS_EMULATOR_OVERLAY=1: returns true (overlay disabled), else `disabled`.
+bool override_disable_overlay(bool disabled) noexcept;
 
 }
 

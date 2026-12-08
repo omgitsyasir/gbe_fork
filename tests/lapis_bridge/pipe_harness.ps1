@@ -12,8 +12,11 @@
   Scenarios:
    normal  listener up before the game starts
    late    listener starts 1.5 s after the events were queued (tests buffering and reconnect backoff)
-   drop    listener closes the first connection after one line (tests reconnect and resend)
+   drop    listener closes the first connection after one line (tests reconnect, resend and the repeated
+           session.start on the new connection)
    inert   LAPIS_BRIDGE_ENDPOINT unset: nothing may connect
+   duplex  listener sends v2 commands (ping, state.sync, achievement.unlock, achievement.reset) and checks they are
+           applied without echo; also uses LAPIS_SAVE_DIR and LAPIS_SUPPRESS_EMULATOR_OVERLAY
 
   Exit code 0 when every check passes. All files go to a temporary folder, removed afterwards unless -Keep.
 
@@ -22,7 +25,7 @@
 #>
 param(
   [Parameter(Mandatory = $true)][string]$DllPath,
-  [ValidateSet('normal', 'late', 'drop', 'inert')][string]$Scenario = 'normal',
+  [ValidateSet('normal', 'late', 'drop', 'inert', 'duplex')][string]$Scenario = 'normal',
   [switch]$Keep
 )
 
@@ -67,7 +70,15 @@ $env:SteamAppId = '480'
 $env:LAPIS_PLAYER_NAME = $expectedName
 $env:LAPIS_STEAM_ID = "$expectedId"
 $env:LAPIS_LANGUAGE = 'German'
-$env:LAPIS_REMOTE_STORAGE_DIR = $saves
+if ($Scenario -eq 'duplex') {
+  # the newer name; it wins over LAPIS_REMOTE_STORAGE_DIR, pointed elsewhere to prove it
+  $env:LAPIS_SAVE_DIR = $saves
+  $env:LAPIS_REMOTE_STORAGE_DIR = Join-Path $work 'wrong-saves'
+  $env:LAPIS_SUPPRESS_EMULATOR_OVERLAY = '1'
+} else {
+  Remove-Item Env:LAPIS_SAVE_DIR, Env:LAPIS_SUPPRESS_EMULATOR_OVERLAY -ErrorAction SilentlyContinue
+  $env:LAPIS_REMOTE_STORAGE_DIR = $saves
+}
 if ($Scenario -eq 'inert') { Remove-Item Env:LAPIS_BRIDGE_ENDPOINT -ErrorAction SilentlyContinue }
 else { $env:LAPIS_BRIDGE_ENDPOINT = $endpoint }
 
@@ -87,6 +98,25 @@ public class LapisTestListener
   public int Connections;
   private readonly string name;
   private readonly bool dropFirst;
+  private readonly object sendLock = new object();
+  private NamedPipeServerStream latest;
+
+  // writes one line to the most recent connection
+  public bool Send(string line)
+  {
+    lock (sendLock)
+    {
+      if (latest == null) return false;
+      try
+      {
+        byte[] bytes = new UTF8Encoding(false).GetBytes(line + "\n");
+        latest.Write(bytes, 0, bytes.Length);
+        latest.Flush();
+        return true;
+      }
+      catch (Exception) { return false; }
+    }
+  }
 
   public LapisTestListener(string name, bool dropFirst) { this.name = name; this.dropFirst = dropFirst; }
 
@@ -110,6 +140,7 @@ public class LapisTestListener
         int n = Interlocked.Increment(ref Connections);
         NamedPipeServerStream connected = server;
         server = null;
+        lock (sendLock) { latest = connected; }
         var reader = new Thread(delegate () { Read(connected, n); });
         reader.IsBackground = true;
         reader.Start();
@@ -161,6 +192,7 @@ public static class FlatSteam
 
   [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_Init();
   [DllImport(Dll, CallingConvention = CC)] public static extern void SteamAPI_Shutdown();
+  [DllImport(Dll, CallingConvention = CC)] public static extern void SteamAPI_RunCallbacks();
 
   [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamUser_v023();
   [DllImport(Dll, CallingConvention = CC)] public static extern IntPtr SteamAPI_SteamFriends_v018();
@@ -174,6 +206,7 @@ public static class FlatSteam
 
   [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamUserStats_SetAchievement(IntPtr self, string name);
   [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamUserStats_ClearAchievement(IntPtr self, string name);
+  [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamUserStats_GetAchievement(IntPtr self, string name, [MarshalAs(UnmanagedType.I1)] out bool achieved);
   [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamUserStats_IndicateAchievementProgress(IntPtr self, string name, uint cur, uint max);
   [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamUserStats_SetStatInt32(IntPtr self, string name, int value);
   [DllImport(Dll, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SteamAPI_ISteamUserStats_SetStatFloat(IntPtr self, string name, float value);
@@ -214,6 +247,32 @@ function Wait-Lines([LapisTestListener]$l, [scriptblock]$done, [int]$timeoutMs) 
   return $false
 }
 
+function Get-Achieved([IntPtr]$stats, [string]$name) {
+  $achieved = $false
+  $null = [FlatSteam]::SteamAPI_ISteamUserStats_GetAchievement($stats, $name, [ref]$achieved)
+  return $achieved
+}
+
+# pumps SteamAPI_RunCallbacks (which applies queued Lapis commands) until $done is true
+function Wait-Applied([scriptblock]$done, [int]$timeoutMs) {
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+    [FlatSteam]::SteamAPI_RunCallbacks()
+    if (& $done) { return $true }
+    Start-Sleep -Milliseconds 20
+  }
+  return $false
+}
+
+function Get-EarnedOnDisk([string]$name) {
+  $file = Join-Path $saves '480\achievements.json'
+  if (-not (Test-Path $file)) { return $null }
+  $json = Get-Content -Raw $file | ConvertFrom-Json
+  $entry = $json.PSObject.Properties[$name]
+  if ($null -eq $entry) { return $false }
+  return [bool]$entry.Value.earned
+}
+
 Write-Host "Lapis bridge pipe test: $dllName ($(if ($is64) { 'x64' } else { 'x86' })), scenario '$Scenario'"
 Write-Host "  endpoint \\.\pipe\$endpoint, sandbox $work"
 
@@ -241,6 +300,40 @@ try {
     Start-Sleep -Milliseconds 300
   }
 
+  if ($Scenario -eq 'duplex') {
+    Check (Wait-Lines $listener { param($s) $s.Count -ge 1 } 5000) 'session.start arrives'
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Check ($listener.Send('{"v":2,"type":"ping"}')) 'listener sends ping'
+    Check (Wait-Lines $listener { param($s) @($s | Where-Object { $_ -like '*"pong"*' }).Count -ge 1 } 2000) "pong answers ping without RunCallbacks ($($sw.ElapsedMilliseconds) ms)"
+
+    # garbage, wrong version and unknown types are ignored
+    $null = $listener.Send('not json')
+    $null = $listener.Send('{"v":1,"type":"achievement.unlock","apiName":"ACH_WIN_ONE_GAME"}')
+    $null = $listener.Send('{"v":2,"type":"something.else","apiName":"ACH_WIN_ONE_GAME"}')
+    $null = $listener.Send('{"v":2,"type":"state.sync","unlocked":["ACH_WIN_ONE_GAME", 5, "", "NOT_DEFINED"]}')
+    Check (Wait-Applied { Get-Achieved $stats 'ACH_WIN_ONE_GAME' } 3000) 'state.sync unlocks ACH_WIN_ONE_GAME'
+    Check (-not (Get-Achieved $stats 'ACH_TRAVEL_FAR_ACCUM')) 'state.sync leaves unlisted achievements alone'
+    Check ((Get-EarnedOnDisk 'ACH_WIN_ONE_GAME') -eq $true) 'state.sync persisted to achievements.json'
+
+    $null = $listener.Send('{"v":2,"type":"achievement.unlock","apiName":"ACH_TRAVEL_FAR_ACCUM"}')
+    Check (Wait-Applied { Get-Achieved $stats 'ACH_TRAVEL_FAR_ACCUM' } 3000) 'achievement.unlock unlocks ACH_TRAVEL_FAR_ACCUM'
+    Check ((Get-EarnedOnDisk 'ACH_TRAVEL_FAR_ACCUM') -eq $true) 'achievement.unlock persisted to achievements.json'
+
+    $null = $listener.Send('{"v":2,"type":"achievement.reset","apiName":"ACH_WIN_ONE_GAME"}')
+    Check (Wait-Applied { -not (Get-Achieved $stats 'ACH_WIN_ONE_GAME') } 3000) 'achievement.reset clears ACH_WIN_ONE_GAME'
+    Check ((Get-Achieved $stats 'ACH_TRAVEL_FAR_ACCUM')) 'achievement.reset leaves the other achievement'
+    Check ((Get-EarnedOnDisk 'ACH_WIN_ONE_GAME') -eq $false) 'achievement.reset persisted to achievements.json'
+
+    $null = $listener.Send('{"v":2,"type":"achievement.unlock","apiName":"ACH_WIN_ONE_GAME"}')
+    $null = $listener.Send('{"v":2,"type":"achievement.reset","apiName":"*"}')
+    Check (Wait-Applied { -not (Get-Achieved $stats 'ACH_WIN_ONE_GAME') -and -not (Get-Achieved $stats 'ACH_TRAVEL_FAR_ACCUM') } 3000) 'achievement.reset "*" clears every achievement'
+    Check ((Get-EarnedOnDisk 'ACH_WIN_ONE_GAME') -eq $false -and (Get-EarnedOnDisk 'ACH_TRAVEL_FAR_ACCUM') -eq $false) 'achievement.reset "*" persisted to achievements.json'
+
+    # the game's own unlock is still reported: muting is limited to applying commands
+    $null = [FlatSteam]::SteamAPI_ISteamUserStats_SetAchievement($stats, 'ACH_TRAVEL_FAR_ACCUM')
+    Check (Wait-Lines $listener { param($s) @($s | Where-Object { $_ -like '*"achievement.unlocked"*' }).Count -ge 1 } 3000) "the game's own unlock is still reported"
+  } else {
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_SetAchievement($stats, 'ACH_WIN_ONE_GAME')
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_SetAchievement($stats, 'ACH_WIN_ONE_GAME') # repeat: no second event
   $null = [FlatSteam]::SteamAPI_ISteamUserStats_IndicateAchievementProgress($stats, 'ACH_TRAVEL_FAR_ACCUM', 3, 10)
@@ -254,13 +347,16 @@ try {
   $null = [FlatSteam]::SteamAPI_ISteamFriends_ClearRichPresence($friends)
   $rgb = New-Object byte[] (4 * 4 * 3)
   Check ([FlatSteam]::SteamAPI_ISteamScreenshots_WriteScreenshot($shots, $rgb, [uint32]$rgb.Length, 4, 4) -ne 0) 'WriteScreenshot'
+  }
 
   if ($Scenario -eq 'late') {
     Start-Sleep -Milliseconds 1500
     $listener.Start()
   }
 
-  if ($Scenario -ne 'inert') {
+  if ($Scenario -eq 'duplex') {
+    # nothing more to wait for
+  } elseif ($Scenario -ne 'inert') {
     $arrived = Wait-Lines $listener { param($s) @($s | Where-Object { $_ -like '*"screenshot.saved"*' }).Count -ge 1 } 10000
     Check $arrived 'events arrive before SteamAPI_Shutdown'
   } else {
@@ -289,17 +385,27 @@ try {
       try { $events += ($line | ConvertFrom-Json) } catch { $parsed = $false }
     }
     Check $parsed 'every line is a JSON object'
-    Check (@($events | Where-Object { $_.v -ne 1 -or $_.appId -ne 480 -or -not $_.ts -or -not $_.pid }).Count -eq 0) 'envelope: v=1, appId=480, ts, pid on every line'
+    Check (@($events | Where-Object { $_.v -ne 2 -or $_.appId -ne 480 -or -not $_.ts -or -not $_.pid }).Count -eq 0) 'envelope: v=2, appId=480, ts, pid on every line'
 
     $types = @($events | ForEach-Object { $_.type })
-    $expected = @('session.start', 'achievement.unlocked', 'achievement.progress', 'achievement.cleared',
-      'stats.set', 'stats.set', 'stats.set', 'stats.reset', 'presence.set', 'presence.cleared', 'presence.cleared',
-      'screenshot.saved', 'session.end')
+    if ($Scenario -eq 'duplex') {
+      $expected = @('session.start', 'pong', 'achievement.unlocked', 'session.end')
+    } else {
+      $expected = @('session.start', 'achievement.unlocked', 'achievement.progress', 'achievement.cleared',
+        'stats.set', 'stats.set', 'stats.set', 'stats.reset', 'presence.set', 'presence.cleared', 'presence.cleared',
+        'screenshot.saved', 'session.end')
+      # a new connection starts with session.start again
+      if ($Scenario -eq 'drop') { $expected = @('session.start') + $expected }
+    }
     Check (($types -join ',') -eq ($expected -join ',')) "event order: $($expected -join ', ')"
 
     $start = $events | Where-Object { $_.type -eq 'session.start' } | Select-Object -First 1
     Check ($start.data.steamId -eq "$expectedId" -and $start.data.playerName -eq $expectedName -and $start.data.language -eq 'german') 'session.start carries the overridden identity (SteamID64 as a string)'
 
+    if ($Scenario -eq 'duplex') {
+      $unlock = $events | Where-Object { $_.type -eq 'achievement.unlocked' } | Select-Object -First 1
+      Check ($unlock.apiName -eq 'ACH_TRAVEL_FAR_ACCUM') 'only the game''s own unlock went up the pipe (no echo of Lapis commands)'
+    } else {
     $unlock = $events | Where-Object { $_.type -eq 'achievement.unlocked' } | Select-Object -First 1
     Check ($unlock.apiName -eq 'ACH_WIN_ONE_GAME' -and $unlock.unlockedAt -gt 1700000000 -and $unlock.data.unlocked -eq $true) 'achievement.unlocked has top-level apiName/unlockedAt for Lapis default mappings'
     Check (@($events | Where-Object { $null -ne $_.PSObject.Properties['apiName'] }).Count -eq 1) 'only the unlock line has a top-level apiName (Lapis maps every such line as an unlock)'
@@ -317,11 +423,17 @@ try {
     Check ($shot.data.file -like '*.png' -and $shot.data.width -eq 4 -and $shot.data.height -eq 4) 'screenshot.saved file/width/height'
 
     if ($Scenario -eq 'drop') { Check ($listener.Connections -ge 2) 'reconnected after the listener dropped the pipe' }
+    }
   }
 
-  # LAPIS_REMOTE_STORAGE_DIR moved the save root
-  Check (Test-Path (Join-Path $saves '480\achievements.json')) 'LAPIS_REMOTE_STORAGE_DIR: achievements.json under the override'
-  Check (@(Get-ChildItem (Join-Path $saves '480\screenshots') -Filter *.png -ErrorAction SilentlyContinue).Count -eq 1) 'LAPIS_REMOTE_STORAGE_DIR: screenshot under the override'
+  # the save root override moved the save root
+  $saveVar = if ($Scenario -eq 'duplex') { 'LAPIS_SAVE_DIR' } else { 'LAPIS_REMOTE_STORAGE_DIR' }
+  Check (Test-Path (Join-Path $saves '480\achievements.json')) "${saveVar}: achievements.json under the override"
+  if ($Scenario -eq 'duplex') {
+    Check (-not (Test-Path (Join-Path $work 'wrong-saves'))) 'LAPIS_SAVE_DIR wins over LAPIS_REMOTE_STORAGE_DIR'
+  } else {
+    Check (@(Get-ChildItem (Join-Path $saves '480\screenshots') -Filter *.png -ErrorAction SilentlyContinue).Count -eq 1) "${saveVar}: screenshot under the override"
+  }
 }
 finally {
   if (-not $Keep) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }

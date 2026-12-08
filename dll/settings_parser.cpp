@@ -2145,7 +2145,7 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
     
     std::string save_path(Local_Storage::get_user_appdata_path());
     bool local_save = parse_local_save(save_path);
-    lapis_bridge::override_save_root(save_path); // LAPIS: LAPIS_REMOTE_STORAGE_DIR
+    lapis_bridge::override_save_root(save_path); // LAPIS: LAPIS_SAVE_DIR / LAPIS_REMOTE_STORAGE_DIR
     PRINT_DEBUG("program path: '%s', base path for saves: '%s'", program_path.c_str(), save_path.c_str());
 
     Local_Storage *local_storage = new Local_Storage(save_path);
@@ -2237,6 +2237,8 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
     }
 
     parse_overlay_general_config(settings_client, settings_server);
+    settings_client->disable_overlay = lapis_bridge::override_disable_overlay(settings_client->disable_overlay); // LAPIS: LAPIS_SUPPRESS_EMULATOR_OVERLAY
+    settings_server->disable_overlay = lapis_bridge::override_disable_overlay(settings_server->disable_overlay); // LAPIS: LAPIS_SUPPRESS_EMULATOR_OVERLAY
     parse_overlay_hotkeys(settings_client, settings_server);
     load_overlay_appearance(settings_client, settings_server, local_storage);
     parse_steam_game_stats_reports_dir(settings_client, settings_server);

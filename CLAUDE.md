@@ -5,8 +5,9 @@ bridge**: the emulator reports game events to an external Lapis process over loc
 
 - `origin` = `omgitsyasir/gbe_fork`, `upstream` = `Detanup01/gbe_fork`
 - Default branch: `dev`
-- `lapis_bridge/` (Slice 1) reports achievements, stats, rich presence and screenshots, and applies the `LAPIS_*`
-  environment overrides. End-to-end test: `tests/lapis_bridge/pipe_harness.ps1` (usage in its header).
+- `lapis_bridge/` (IPC v2) reports achievements, stats, rich presence and screenshots, applies achievement commands
+  sent back by Lapis on the same connection, and applies the `LAPIS_*` environment overrides. End-to-end test:
+  `tests/lapis_bridge/pipe_harness.ps1` (usage and scenarios in its header; run every scenario on x64 and x86).
 
 ## Repository layout
 
@@ -239,7 +240,9 @@ Find code by function name; line numbers drift with upstream merges. Most entry 
 4. Do not reformat, rename or refactor upstream code. Do not add members to upstream classes if a free function in
    `lapis_bridge` can do it.
 5. The `lapis_bridge/` public header exposes plain types only (no Steam classes, no OS headers) and every function is
-   `noexcept`. The bridge never takes `global_mutex` and never calls back into the emulator.
+   `noexcept`. The bridge never takes `global_mutex`, and its I/O thread never calls into the emulator. Inbound
+   commands are pulled by the emulator: `Steam_User_Stats::steam_run_callback` calls `lapis_bridge::apply_inbound`
+   with lambdas (a `LAPIS-BEGIN`/`LAPIS-END` block), which run on the game's RunCallbacks thread.
 6. Build integration, marked `-- LAPIS:` in `premake5.lua`: add `"lapis_bridge/**"` to `common_files` and
    `"lapis_bridge"` to `common_include`. `common_files` is used by both API builds, both steamclient builds and
    `tool_lobby_connect`. Regenerate the solution afterwards.
@@ -263,8 +266,13 @@ Lapis's `NamedPipeBridge.NormalizeName` and `UnixSocketBridge.ResolvePath`:
 **Framing.** UTF-8 JSON, one object per line, terminated by `\n`. Serialize with
 `nlohmann::json::dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)` so game-supplied bytes cannot throw.
 
-**Message shape** (v1, implemented in `lapis_bridge.cpp`). Envelope on every line:
-`{"v":1,"type":"...","ts":<unix ms>,"appId":<uint>,"pid":<uint>,"data":{...}}`.
+The connection is full duplex: the client opens the pipe for read and write, so Lapis must create it
+`PipeDirection.InOut`. A server that refuses read access (`PipeDirection.In`) gets a write-only connection and no
+commands.
+
+**Message shape** (v2, implemented in `lapis_bridge.cpp`). Envelope on every outbound line:
+`{"v":2,"type":"...","ts":<unix ms>,"appId":<uint>,"pid":<uint>,"data":{...}}`. v2 changed only the version number
+and added `pong` and the inbound commands; outbound payloads are as in v1.
 
 Lapis's launcher (`BridgePayloadMapper`) reads each line through the profile's `fieldMappings`, defaulting to
 `$.apiName` and `$.unlockedAt` (unix s or ms, or ISO 8601), and treats **every line with a top-level `apiName` as an
@@ -272,12 +280,12 @@ unlock**. So only `achievement.unlocked` has top-level `apiName`/`unlockedAt`; e
 Lapis consumes unlocks only for now; it ignores the other types until it maps them.
 
 ```json
-{"v":1,"type":"achievement.unlocked","ts":1796668119729,"appId":480,"pid":22968,"apiName":"ACH_WIN_ONE_GAME","unlockedAt":1796668119,"data":{"apiName":"ACH_WIN_ONE_GAME","unlocked":true,"unlockedAt":1796668119}}
+{"v":2,"type":"achievement.unlocked","ts":1796668119729,"appId":480,"pid":22968,"apiName":"ACH_WIN_ONE_GAME","unlockedAt":1796668119,"data":{"apiName":"ACH_WIN_ONE_GAME","unlocked":true,"unlockedAt":1796668119}}
 ```
 
 | `type` | `data` |
 | --- | --- |
-| `session.start` | `steamId` (string), `playerName`, `language` |
+| `session.start` | `steamId` (string), `playerName`, `language`. Sent again first on every reconnection |
 | `session.end` | `dropped` (events lost to a full queue this session) |
 | `achievement.unlocked` | `apiName`, `unlocked: true`, `unlockedAt` |
 | `achievement.cleared` | `apiName`, `unlocked: false` |
@@ -288,20 +296,46 @@ Lapis consumes unlocks only for now; it ignores the other types until it maps th
 | `presence.cleared` | `key` (one key removed), or `all: true` (`ClearRichPresence`) |
 | `screenshot.saved` | `file` (name only), `width`, `height` |
 | `bridge.dropped` | `count` (sent before the next batch after drops) |
+| `pong` | empty; answers `ping` |
 
 Send 64-bit IDs (SteamID64) as strings. Send file names and sizes, never file contents. Not sent yet:
 `stats.stored`, `remote_storage.written`.
 
+**Inbound commands** (Lapis to emulator, same framing). Lines without `"v":2`, unparsable lines, unknown types and
+lines over 1 MiB are ignored.
+
+| Command | Effect |
+| --- | --- |
+| `{"v":2,"type":"ping"}` | The I/O thread answers `pong` at once (no RunCallbacks needed) |
+| `{"v":2,"type":"state.sync","unlocked":["ACH",...]}` | Unlocks each listed achievement (non-strings skipped) |
+| `{"v":2,"type":"achievement.unlock","apiName":"ACH"}` | Unlocks one achievement |
+| `{"v":2,"type":"achievement.reset","apiName":"ACH"}` | Clears one achievement; `"*"` clears every defined one |
+
+- Achievement commands are queued (16384 max, oldest dropped) and applied on the next `SteamAPI_RunCallbacks`
+  through `set_achievement_internal` / `clear_achievement_internal`, so `achievements.json` is saved, unknown names
+  are ignored, `achievements_bypass=1` makes unlocks no-ops, and the emulator overlay may show a toast. A
+  thread-local flag mutes `achievement.unlocked` / `achievement.cleared` while they run: nothing echoes back.
+- A game that never calls `SteamAPI_RunCallbacks` never applies commands. Unapplied commands are dropped at `stop()`.
+
 **Environment overrides** (independent of `LAPIS_BRIDGE_ENDPOINT`; applied in `create_localstorage_settings`, so
-they win over every ini): `LAPIS_PLAYER_NAME`, `LAPIS_STEAM_ID` (decimal SteamID64 of an individual account, else
-ignored), `LAPIS_LANGUAGE` (lower-cased), `LAPIS_REMOTE_STORAGE_DIR` (replaces the whole save root, so `remote/`,
-achievements, stats and screenshots go under `<dir>/<appid>/`). Lapis does not set these by default; add them to the
-Bridge Profile's environment variables.
+they win over every ini; blank values are ignored):
+
+| Variable | Effect |
+| --- | --- |
+| `LAPIS_PLAYER_NAME` | Persona name |
+| `LAPIS_STEAM_ID` | Decimal SteamID64 of an individual account; anything else keeps the ini / generated ID |
+| `LAPIS_LANGUAGE` | Game language, lower-cased |
+| `LAPIS_SAVE_DIR` | Replaces the whole save root: `remote/`, achievements, stats and screenshots go under `<dir>/<appid>/` |
+| `LAPIS_REMOTE_STORAGE_DIR` | Older name for `LAPIS_SAVE_DIR`, used only when that is unset |
+| `LAPIS_SUPPRESS_EMULATOR_OVERLAY` | `1` sets `disable_overlay`: no renderer hooks, no emulator toasts (experimental builds) |
+
+Lapis does not set these by default; add them to the Bridge Profile's environment variables.
 
 **Threading.**
 
 - Hooks only copy data into a bounded in-memory queue and return. No IO, connect or wait on the game thread.
-- One background writer thread owns the connection, serialization and writes.
+- One background I/O thread owns the connection, serialization, writes and reads. While connected it polls for
+  inbound data every 25 ms; while disconnected it reconnects with backoff (100 ms to 5 s) even when idle.
 - Full queue: drop the oldest entry and count drops. Never block the producer.
 - Disconnected pipe: reconnect with backoff; the game is unaffected.
 - Writes must be cancellable (overlapped IO on Windows; non-blocking socket with `MSG_NOSIGNAL` on Linux, so no

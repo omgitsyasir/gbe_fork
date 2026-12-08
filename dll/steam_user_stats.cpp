@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_user_stats.h"
+#include "lapis_bridge.h" // LAPIS: bridge hooks
 #include <random>
 
 
@@ -451,6 +452,12 @@ void Steam_User_Stats::steam_run_callback()
     send_updated_stats();
     load_achievements_icons();
     send_pending_user_stats_requests();
+    // LAPIS-BEGIN: apply achievement commands from Lapis (no events echoed back)
+    lapis_bridge::apply_inbound(
+        [this](const std::string &name) { set_achievement_internal(name.c_str()); },
+        [this](const std::string &name) { clear_achievement_internal(name.c_str()); },
+        [this]() { return sorted_achievement_names; });
+    // LAPIS-END
 }
 
 
